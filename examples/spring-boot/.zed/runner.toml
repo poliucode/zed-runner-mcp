@@ -1,0 +1,18 @@
+[runner]
+strict_allowlist = true
+
+[services.spring-boot]
+allow_agent_control = true
+ports = [8080]
+graceful_timeout_sec = 10
+
+[services.spring-boot.ready_check]
+http_url = "http://127.0.0.1:8080/actuator/health"
+http_json_field = "status"
+http_json_value = "UP"
+timeout_sec = 60
+
+[services.spring-boot.debug]
+adapter_type = "java"
+port = 5005
+extra_args = ["-Dspring-boot.run.jvmArguments=-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:5005"]

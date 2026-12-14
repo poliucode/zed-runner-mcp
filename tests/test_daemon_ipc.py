@@ -1,0 +1,143 @@
+import asyncio
+import json
+import os
+import sqlite3
+from contextlib import closing, suppress
+from pathlib import Path
+from typing import Any
+
+import httpx
+import psutil
+import pytest
+
+from zed_runner_mcp.client import DaemonClient, DaemonError, resolve_state_dir
+from zed_runner_mcp.models import ServiceRuntimeState, ServiceStatus
+
+
+async def _exited(process: psutil.Process) -> None:
+    async with asyncio.timeout(12):
+        with suppress(psutil.NoSuchProcess):
+            while process.is_running() and process.status() != psutil.STATUS_ZOMBIE:
+                await asyncio.sleep(0.05)
+
+
+async def test_lazy_spawn_auth_shared_service_and_shutdown(runner: Any) -> None:
+    first = runner.client
+    second = DaemonClient(runner.state_dir)
+    assert resolve_state_dir() == runner.state_dir
+    assert not await first.is_running()
+    one, two = await asyncio.gather(first.ensure_running(), second.ensure_running())
+    assert one == two
+    assert one.host == "127.0.0.1" and one.port > 0
+    daemon = psutil.Process(one.pid)
+    info_path = runner.state_dir / "daemon.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    assert info["pid"] == one.pid and len(info["token"]) >= 43
+    if os.name != "nt":
+        assert info_path.stat().st_mode & 0o777 == 0o600
+
+    base_url = f"http://{one.host}:{one.port}"
+    async with httpx.AsyncClient(base_url=base_url, trust_env=False) as http:
+        for method, path in (
+            ("GET", "/health"),
+            ("POST", "/shutdown"),
+            ("GET", "/audit"),
+            ("GET", "/workspaces"),
+            ("POST", "/services/start"),
+            ("POST", "/logs/read"),
+            ("POST", "/zed/open"),
+            ("GET", "/zed/config"),
+        ):
+            assert (await http.request(method, path)).status_code == 401
+            response = await http.request(method, path, headers={"Authorization": "Bearer wrong"})
+            assert response.status_code == 401
+        authorized = await http.get("/health", headers={"Authorization": f"Bearer {info['token']}"})
+        assert authorized.status_code == 200
+        assert "token" not in authorized.json()
+
+    (spec,) = await first.list_services(runner.workspace)
+    assert spec.env["RUNNER_TEST_PRIVATE"] == "[REDACTED]"
+    start = await first.start_service(runner.workspace, runner.service_id, idempotency_key="unique")
+    duplicate = await second.start_service(
+        runner.workspace,
+        runner.service_id,
+        idempotency_key="unique",
+    )
+    assert start == duplicate
+    assert start["status"] == ServiceStatus.READY, start
+    state = await second.get_service_status(runner.workspace, runner.service_id)
+    assert isinstance(state, ServiceRuntimeState) and state.current_run is not None
+    child = psutil.Process(state.current_run.pid)
+    assert state.current_run.run_id == start["run_id"]
+    assert state.spec.env["RUNNER_TEST_PRIVATE"] == "[REDACTED]"
+    assert any(
+        "READY" in line
+        for line in (await second.read_service_logs(runner.workspace, runner.service_id)).lines
+    )
+    (workspace,) = await second.discover_workspaces(include_zed=False)
+    assert workspace.paths == [str(runner.workspace)]
+    db = runner.profile / "db" / "0-stable" / "db.sqlite"
+    db.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("CREATE TABLE workspaces (workspace_id INTEGER, paths TEXT)")
+        connection.executemany(
+            "INSERT INTO workspaces VALUES (?, ?)",
+            [(7, str(runner.workspace)), (8, str(runner.workspace.parent))],
+        )
+    combined = await second.discover_workspaces()
+    assert [item.workspace_id for item in combined] == [7, 8]
+    operation = await first.get_operation(start["operation_id"])
+    assert operation.status == "succeeded"
+    (audit,) = await second.get_audit(limit=1)
+    assert audit.action == "start" and audit.run_id == start["run_id"]
+
+    assert await second.shutdown_daemon()
+    await asyncio.gather(_exited(daemon), _exited(child))
+    assert not info_path.exists()
+    assert not await first.is_running()
+
+
+async def test_idle_waits_for_active_service_and_archives_remain(
+    runner: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZED_RUNNER_IDLE_TIMEOUT", "0.8")
+    client = runner.client
+    status = await client.ensure_running()
+    daemon = psutil.Process(status.pid)
+    start = await client.start_service(runner.workspace, runner.service_id)
+    assert start["status"] == ServiceStatus.READY
+    state = await client.get_service_status(runner.workspace, runner.service_id)
+    assert isinstance(state, ServiceRuntimeState) and state.current_run is not None
+    child = psutil.Process(state.current_run.pid)
+
+    await asyncio.sleep(1.15)
+    assert daemon.is_running() and child.is_running()
+    stopped = await client.stop_service(runner.workspace, runner.service_id, force=True)
+    assert stopped["status"] == ServiceStatus.STOPPED
+    await asyncio.gather(_exited(daemon), _exited(child))
+    assert not (runner.state_dir / "daemon.json").exists()
+
+    monkeypatch.setenv("ZED_RUNNER_IDLE_TIMEOUT", "1800")
+    archived = await client.read_service_logs(
+        runner.workspace,
+        runner.service_id,
+        run_id=start["run_id"],
+    )
+    assert "READY" in archived.text
+
+
+async def test_bad_metadata_is_replaced_and_log_paths_are_scoped(runner: Any) -> None:
+    runner.state_dir.mkdir()
+    metadata = runner.state_dir / "daemon.json"
+    metadata.write_text('{"host":"not-loopback.example","token":"wrong"}', encoding="utf-8")
+    status = await runner.client.ensure_running()
+    assert status.host == "127.0.0.1"
+    assert json.loads(metadata.read_text(encoding="utf-8"))["token"] != "wrong"
+    with pytest.raises(DaemonError) as error:
+        await runner.client.read_service_logs(
+            runner.workspace,
+            runner.service_id,
+            run_id=str(Path("..") / "daemon.json"),
+        )
+    assert error.value.status_code == 400

@@ -1,0 +1,307 @@
+import asyncio
+import json
+import os
+import socket
+import sys
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from textwrap import dedent
+
+import psutil
+import pytest
+
+from zed_runner_mcp.logs import LogHub
+from zed_runner_mcp.models import DebugSpec, ReadyCheckSpec, ServiceSpec, ServiceStatus
+from zed_runner_mcp.process_manager import ProcessSupervisor
+
+_IDLE = "import time; time.sleep(60)"
+
+
+@pytest.fixture
+async def supervisor(tmp_path: Path) -> AsyncIterator[ProcessSupervisor]:
+    state_dir = tmp_path / "state"
+    supervisor = ProcessSupervisor(state_dir, LogHub(state_dir))
+    try:
+        yield supervisor
+    finally:
+        await supervisor.close()
+
+
+def _service(service_id: str, code: str = _IDLE, **kwargs) -> ServiceSpec:
+    return ServiceSpec(
+        id=service_id,
+        label=service_id,
+        command=sys.executable,
+        args=["-u", "-c", dedent(code)],
+        graceful_timeout_sec=0.2,
+        **kwargs,
+    )
+
+
+async def _until(predicate: Callable[[], bool], timeout: float = 8) -> None:
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(0.025)
+
+
+def _gone(process: psutil.Process) -> bool:
+    try:
+        return not process.is_running() or process.status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return True
+
+
+@pytest.mark.parametrize("check_type", ["http", "tcp", "log", "all"])
+async def test_real_readiness_probes(
+    tmp_path: Path,
+    supervisor: ProcessSupervisor,
+    check_type: str,
+) -> None:
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+    check = ReadyCheckSpec(timeout_sec=6, interval_sec=0.05)
+    if check_type in {"http", "all"}:
+        check.http_url = f"http://127.0.0.1:{port}/health"
+        check.http_status = 201
+        check.http_json_field = "health.ready"
+        check.http_json_value = True
+    if check_type in {"tcp", "all"}:
+        check.tcp_port = port
+    if check_type in {"log", "all"}:
+        check.log_regex = r"boot\s+complete"
+    script = f"""
+        import http.server
+        import sys
+        import time
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(201)
+                self.end_headers()
+                self.wfile.write(b'{{"health": {{"ready": true}}}}')
+
+        print("initializing", file=sys.stderr)
+        time.sleep(0.25)
+        server = http.server.HTTPServer(("127.0.0.1", {port}), Handler)
+        print("boot complete")
+        server.serve_forever()
+    """
+    service = _service("api", script, ready_check=check, mirror_log_to_zed=True)
+    pending = await supervisor.start(tmp_path, service, caller="agent", wait_timeout_sec=0.05)
+    assert pending["status"] == ServiceStatus.STARTING
+    operation_id = pending["operation_id"]
+    await _until(lambda: supervisor.get_operation(operation_id).status != "running")
+    operation = supervisor.get_operation(operation_id)
+    assert operation.status == "succeeded", operation.message
+    assert "initializing" in operation.log_tail and "boot complete" in operation.log_tail
+    state = supervisor.get_state(tmp_path, service.id)
+    assert state.status == ServiceStatus.READY
+    assert (tmp_path / ".zed" / "logs" / "api.log").is_file()
+    process = psutil.Process(state.current_run.pid)
+    assert (await supervisor.stop(tmp_path, service))["status"] == ServiceStatus.STOPPED
+    await _until(lambda: _gone(process))
+
+
+async def test_stop_kills_parent_and_grandchild(
+    tmp_path: Path,
+    supervisor: ProcessSupervisor,
+) -> None:
+    script = """
+        import os
+        import signal
+        import subprocess
+        import sys
+        import time
+
+        sig = signal.SIGBREAK if os.name == "nt" else signal.SIGTERM
+        signal.signal(sig, signal.SIG_IGN)
+        grandchild = subprocess.Popen([
+            sys.executable, "-u", "-c",
+            "import os, signal, time;"
+            "signal.signal(signal.SIGBREAK if os.name == 'nt' else signal.SIGTERM, signal.SIG_IGN);"
+            "print('grandchild', os.getpid(), flush=True); time.sleep(60)"
+        ])
+        time.sleep(60)
+    """
+    service = _service("tree", script, ready_check=ReadyCheckSpec(log_regex=r"grandchild \d+"))
+    result = await supervisor.start(tmp_path, service, wait_timeout_sec=8)
+    assert result["status"] == ServiceStatus.READY, result
+    managed = supervisor.get_state(tmp_path, service.id).current_run
+    parent = psutil.Process(managed.pid)
+    grandchild = psutil.Process(int(result["log_tail"].split()[-1]))
+    try:
+        assert grandchild.pid in {child.pid for child in parent.children(recursive=True)}
+        stopped = await supervisor.stop(tmp_path, service)
+        assert stopped["status"] == ServiceStatus.STOPPED
+        await _until(lambda: _gone(parent) and _gone(grandchild))
+    finally:
+        if not _gone(grandchild):
+            grandchild.kill()
+
+
+async def test_restart_and_idempotency(
+    tmp_path: Path,
+    supervisor: ProcessSupervisor,
+) -> None:
+    service = _service("server")
+    first, duplicate = await asyncio.gather(
+        supervisor.start(tmp_path, service, idempotency_key="launch"),
+        supervisor.start(tmp_path, service, idempotency_key="launch"),
+    )
+    assert first == duplicate and first["status"] == ServiceStatus.RUNNING
+    original = psutil.Process(supervisor.get_state(tmp_path, service.id).current_run.pid)
+    restarted = await supervisor.restart(tmp_path, service, idempotency_key="restart")
+    assert restarted["status"] == ServiceStatus.RUNNING
+    assert restarted["run_id"] != first["run_id"]
+    assert await supervisor.restart(tmp_path, service, idempotency_key="restart") == restarted
+    await _until(lambda: _gone(original))
+    audit = (supervisor.state_dir / "audit.jsonl").read_text(encoding="utf-8")
+    assert [json.loads(line)["action"] for line in audit.splitlines()] == ["start", "restart"]
+
+
+async def test_hook_failure_prevents_process_start(
+    tmp_path: Path,
+    supervisor: ProcessSupervisor,
+) -> None:
+    hook = "print('hook token=private'); raise SystemExit(9)"
+    service = _service(
+        "blocked",
+        "from pathlib import Path; Path('must-not-start').touch()",
+        before_start=[[sys.executable, "-u", "-c", hook]],
+    )
+    result = await supervisor.start(tmp_path, service, wait_timeout_sec=8)
+    assert result["status"] == ServiceStatus.FAILED
+    operation = supervisor.get_operation(result["operation_id"])
+    assert operation.status == "failed" and "before_start" in operation.message
+    assert "code 9" in operation.message
+    assert "hook token=[REDACTED]" in result["log_tail"]
+    assert not (tmp_path / "must-not-start").exists()
+    assert supervisor.get_state(tmp_path, service.id).last_run.pid is None
+
+
+async def test_dependency_order_and_cycle(
+    tmp_path: Path,
+    supervisor: ProcessSupervisor,
+) -> None:
+    def writing(service_id: str, depends_on: list[str]) -> ServiceSpec:
+        return _service(
+            service_id,
+            f'''
+            import time
+            with open("order.txt", "a", encoding="utf-8") as stream:
+                stream.write("{service_id}\\n")
+            print("READY")
+            time.sleep(60)
+            ''',
+            depends_on=depends_on,
+            ready_check=ReadyCheckSpec(log_regex="READY", interval_sec=0.05),
+        )
+
+    leaf = writing("leaf", [])
+    middle = writing("middle", ["leaf"])
+    root = writing("root", ["middle", "leaf"])
+    result = await supervisor.start(tmp_path, root, services=[middle, leaf], wait_timeout_sec=8)
+    assert result["status"] == ServiceStatus.READY, result
+    assert (tmp_path / "order.txt").read_text(encoding="utf-8").splitlines() == [
+        "leaf",
+        "middle",
+        "root",
+    ]
+    cyclic_leaf = leaf.model_copy(update={"depends_on": ["root"]})
+    with pytest.raises(ValueError, match="root -> middle -> leaf -> root"):
+        await supervisor.start(tmp_path, root, services=[middle, cyclic_leaf])
+
+
+async def test_recovery_validates_create_time(
+    tmp_path: Path,
+    supervisor: ProcessSupervisor,
+) -> None:
+    service = _service("recoverable")
+    result = await supervisor.start(tmp_path, service)
+    assert result["status"] == ServiceStatus.RUNNING
+    original_state = supervisor.state_dir / "state.json"
+    (valid,) = json.loads(original_state.read_text(encoding="utf-8"))
+    identity = psutil.Process(valid["pid"])
+    assert valid["create_time"] == identity.create_time()
+
+    new_state = tmp_path / "recovered"
+    recovered = ProcessSupervisor(new_state, LogHub(new_state))
+    reused = {
+        **valid,
+        "pid": os.getpid(),
+        "create_time": psutil.Process().create_time() - 60,
+        "run_id": "reused-pid",
+        "service_id": "stale",
+    }
+    (new_state / "state.json").write_text(json.dumps([reused, valid]), encoding="utf-8")
+    try:
+        runs = await recovered.recover()
+        assert [run.run_id for run in runs] == [result["run_id"]]
+        assert recovered.get_state(tmp_path, "stale") is None
+        assert recovered.get_state(tmp_path, service.id).current_run.pid == identity.pid
+    finally:
+        await recovered.close()
+    await _until(lambda: _gone(identity))
+
+
+async def test_port_conflict_reports_owner_without_killing_process(
+    tmp_path: Path,
+    supervisor: ProcessSupervisor,
+) -> None:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        service = _service("conflict", ports=[port])
+        result = await supervisor.start(tmp_path, service, wait_timeout_sec=8)
+        state = supervisor.get_state(tmp_path, service.id)
+        assert result["status"] == ServiceStatus.FAILED
+        (conflict,) = state.port_conflicts
+        assert conflict["port"] == port and conflict["pid"] == os.getpid()
+        assert conflict["name"] == psutil.Process().name()
+        assert state.last_run.pid is None
+        assert listener.getsockname()[1] == port
+
+
+async def test_debug_environment_and_readiness_timeout(
+    tmp_path: Path,
+    supervisor: ProcessSupervisor,
+) -> None:
+    service = _service(
+        "debug",
+        """
+        import os
+        import sys
+        import time
+        print("mode=" + os.environ["RUNNER_MODE"] + " args=" + ",".join(sys.argv[1:]))
+        time.sleep(60)
+        """,
+        env={"RUNNER_MODE": "run"},
+        debug=DebugSpec(extra_args=["debug-arg"], extra_env={"RUNNER_MODE": "debug"}),
+        ready_check=ReadyCheckSpec(log_regex="never ready", timeout_sec=0.5, interval_sec=0.05),
+    )
+    result = await supervisor.start(tmp_path, service, mode="debug", wait_timeout_sec=8)
+    operation = supervisor.get_operation(result["operation_id"])
+    assert result["status"] == ServiceStatus.FAILED
+    assert operation.status == "timeout"
+    assert "mode=debug args=debug-arg" in result["log_tail"]
+
+
+async def test_allow_concurrent_runs_and_stop_during_start(
+    tmp_path: Path,
+    supervisor: ProcessSupervisor,
+) -> None:
+    service = _service(
+        "parallel",
+        allow_concurrent_runs=True,
+        ready_check=ReadyCheckSpec(log_regex="never ready", timeout_sec=10),
+    )
+    first, second = await asyncio.gather(
+        *[supervisor.start(tmp_path, service, wait_timeout_sec=0.3) for _ in range(2)]
+    )
+    assert first["status"] == second["status"] == ServiceStatus.STARTING
+    assert first["run_id"] and second["run_id"] and first["run_id"] != second["run_id"]
+    assert (await supervisor.stop(tmp_path, service))["status"] == ServiceStatus.STOPPED
+    assert supervisor.get_state(tmp_path, service.id).current_run is None
+    assert json.loads((supervisor.state_dir / "state.json").read_text()) == []

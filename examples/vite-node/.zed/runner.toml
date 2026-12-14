@@ -1,0 +1,17 @@
+[runner]
+strict_allowlist = true
+
+[services.vite-node]
+allow_agent_control = true
+ports = [5173]
+
+[services.vite-node.ready_check]
+tcp_port = 5173
+log_regex = 'Local:\s+http://127\.0\.0\.1:5173/'
+
+[services.vite-node.debug]
+adapter_type = "node"
+port = 9229
+
+[services.vite-node.debug.extra_env]
+NODE_OPTIONS = "--inspect=127.0.0.1:9229"

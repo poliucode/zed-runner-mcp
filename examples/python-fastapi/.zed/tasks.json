@@ -1,0 +1,8 @@
+[
+  {
+    "label": "Python FastAPI",
+    "command": "python",
+    "args": ["-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000"],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  }
+]

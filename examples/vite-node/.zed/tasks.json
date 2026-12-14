@@ -1,0 +1,8 @@
+[
+  {
+    "label": "Vite Node",
+    "command": "node",
+    "args": ["node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", "5173", "--strictPort"],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  }
+]

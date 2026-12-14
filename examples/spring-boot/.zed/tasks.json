@@ -1,0 +1,8 @@
+[
+  {
+    "label": "Spring Boot",
+    "command": "mvn",
+    "args": ["spring-boot:run"],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  }
+]

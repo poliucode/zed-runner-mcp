@@ -1,0 +1,10 @@
+[runner]
+strict_allowlist = true
+
+[services.python-fastapi]
+allow_agent_control = true
+ports = [8000]
+
+[services.python-fastapi.ready_check]
+http_url = "http://127.0.0.1:8000/openapi.json"
+log_regex = "Application startup complete"

@@ -1,6 +1,7 @@
 """Configuration, runtime state, and diagnostic data shared by the runner."""
 
 import re
+from collections import Counter
 from enum import Enum
 from typing import Annotated, Any, Literal
 
@@ -48,6 +49,22 @@ class HookCommand(BaseModel):
     args: list[str] = Field(default_factory=list)
 
 
+class ListeningPort(BaseModel):
+    port: Port
+    host: str
+    pid: int | None = None
+    process_name: str | None = None
+    role: Literal["service", "debug", "other"] = "service"
+
+
+class ServiceEndpoint(BaseModel):
+    url: str
+    port: Port | None = None
+    label: str = "Service"
+    source: Literal["config", "ready_check", "framework", "log", "port"] = "port"
+    live: bool = False
+
+
 class ServiceSpec(BaseModel):
     id: str = Field(pattern=r"^[a-zA-Z0-9_-]+$")
     label: str
@@ -58,6 +75,9 @@ class ServiceSpec(BaseModel):
     source: Source = "runner_toml"
     allow_concurrent_runs: bool = False
     ports: list[Port] = Field(default_factory=list)
+    base_path: str | None = None
+    urls: list[str] = Field(default_factory=list)
+    url_host: str = Field(default="localhost", min_length=1)
     graceful_timeout_sec: float = Field(default=5.0, ge=0, allow_inf_nan=False)
     depends_on: list[str] = Field(default_factory=list)
     before_start: list[str | list[str] | HookCommand] = Field(default_factory=list)
@@ -107,6 +127,7 @@ class RunRecord(BaseModel):
     mirror_log_path: str | None = None
     caller: str = "local"
     error: str | None = None
+    detected_urls: list[str] = Field(default_factory=list)
 
 
 class OperationRecord(BaseModel):
@@ -129,6 +150,8 @@ class ServiceRuntimeState(BaseModel):
     current_run: RunRecord | None = None
     last_run: RunRecord | None = None
     port_conflicts: list[dict[str, Any]] = Field(default_factory=list)
+    listening_ports: list[ListeningPort] = Field(default_factory=list)
+    endpoints: list[ServiceEndpoint] = Field(default_factory=list)
 
 
 class LogReadResult(BaseModel):
@@ -178,6 +201,54 @@ class DaemonStatus(BaseModel):
     started_at: str
     version: str
     active_services: int
+
+
+class PanelSummary(BaseModel):
+    total: int = 0
+    ready: int = 0
+    running: int = 0
+    starting: int = 0
+    stopping: int = 0
+    failed: int = 0
+    stopped: int = 0
+    workspaces_total: int = 0
+    active_workspaces: int = 0
+    listening_ports_total: int = 0
+
+    @classmethod
+    def from_workspaces(cls, workspaces: list["PanelWorkspaceSnapshot"]) -> "PanelSummary":
+        """Calculate counts from the workspaces and service runs included in a snapshot."""
+        counts: Counter[str] = Counter()
+        active_workspaces = 0
+        listening_ports_total = 0
+        for workspace in workspaces:
+            counts.update(state.status.value for state in workspace.services)
+            active_workspaces += any(state.current_run is not None for state in workspace.services)
+            listening_ports_total += sum(len(state.listening_ports) for state in workspace.services)
+        return cls(
+            total=sum(counts.values()),
+            workspaces_total=len(workspaces),
+            active_workspaces=active_workspaces,
+            listening_ports_total=listening_ports_total,
+            **counts,
+        )
+
+
+class PanelWorkspaceSnapshot(BaseModel):
+    workspace_path: str
+    name: str
+    channel: str = "runner"
+    has_tasks_json: bool = False
+    has_runner_toml: bool = False
+    services: list[ServiceRuntimeState] = Field(default_factory=list)
+
+
+class PanelSnapshot(BaseModel):
+    daemon: DaemonStatus
+    generated_at: str
+    summary: PanelSummary
+    workspaces: list[PanelWorkspaceSnapshot] = Field(default_factory=list)
+    read_only: bool = False
 
 
 class AuditEvent(BaseModel):

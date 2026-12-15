@@ -51,6 +51,7 @@ Issues = "https://github.com/poliucode/zed-runner-mcp/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/zed_runner_mcp"]
+artifacts = ["src/zed_runner_mcp/assets/panel.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

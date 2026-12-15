@@ -5,6 +5,7 @@ import os
 import re
 import tomllib
 import unicodedata
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,119 @@ _VARIABLE = re.compile(r"\$\{([A-Za-z_]\w*)(?::-([^}]*))?\}|\$(ZED_WORKTREE_ROOT
 _ENV_LINE = re.compile(r"(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*)")
 _ENV_QUOTED = re.compile(r"""("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$""")
 _WINDOWS_RESERVED = re.compile(r"(?i:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])")
+
+_SPRING_CONTEXT_KEY = "server.servlet.context-path"
+_SPRING_PROPERTY = re.compile(r"\s*server\.servlet\.context-path(?:\s*[:=]\s*|\s+)(.*)")
+_SPRING_PLACEHOLDER = re.compile(r"\$\{[^}:]+(?::([^}]*))?\}")
+_SPRING_TOKEN = re.compile(
+    r""" "(?:[^"\\]|\\.)*" | '(?:[^']|'')*' | \$\{[^}]*\} | ([{},#]) """, re.X
+)
+
+
+def _unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+        return value[1:-1]
+    return value
+
+
+def _spring_line(raw_line: str) -> str:
+    comment = next(
+        (token.start() for token in _SPRING_TOKEN.finditer(raw_line) if token[1] == "#"),
+        len(raw_line),
+    )
+    return raw_line[:comment].rstrip()
+
+
+def _flow_context_path(value: str, prefix: str) -> str | None:
+    parents = [prefix] if prefix else []
+    start = 1
+    for token in _SPRING_TOKEN.finditer(value, start):
+        delimiter = token[1]
+        if delimiter is None:
+            continue
+        key, _, scalar = value[start:token.start()].partition(":")
+        key = _unquote(key)
+        if delimiter == "{":
+            parents.append(key)
+        else:
+            if ".".join([*parents, key]) == _SPRING_CONTEXT_KEY:
+                return scalar
+            if delimiter == "}" and parents:
+                parents.pop()
+        start = token.end()
+    return None
+
+
+def _yaml_context_path(text: str) -> str | None:
+    parents: list[tuple[int, str]] = []
+    for raw_line in text.splitlines():
+        line = _spring_line(raw_line)
+        if not line:
+            continue
+        if line in {"---", "..."}:
+            parents.clear()
+            continue
+        if line.startswith("{"):
+            found = _flow_context_path(line, "")
+            if found is not None:
+                return found
+            continue
+        indent = len(line) - len(line.lstrip())
+        while parents and parents[-1][0] >= indent:
+            parents.pop()
+        key, separator, value = line.lstrip().partition(":")
+        if not separator:
+            continue
+        key, value = _unquote(key), value.strip()
+        path = ".".join([*(name for _, name in parents), key])
+        if path == _SPRING_CONTEXT_KEY:
+            return value
+        if not value:
+            parents.append((indent, key))
+        elif path in {"server", "server.servlet"} and value.startswith("{"):
+            found = _flow_context_path(value, path)
+            if found is not None:
+                return found
+    return None
+
+
+def normalize_base_path(value: str | None) -> str:
+    """Make a context path suitable for appending to a service URL."""
+    path = (value or "").strip().strip("/")
+    return f"/{path}" if path else ""
+
+
+def detect_spring_context_path(project_dir: Path) -> str | None:
+    """Look for a Spring Boot servlet context path, preferring base configuration."""
+    resources = project_dir / "src" / "main" / "resources"
+    base = [resources / f"application.{suffix}" for suffix in ("properties", "yml", "yaml")]
+    profiles: list[Path] = []
+    with suppress(OSError):
+        profiles = sorted(
+            file for file in resources.glob("application-*")
+            if file.suffix in {".properties", ".yml", ".yaml"}
+        )
+    for file in [*base, *profiles]:
+        try:
+            text = file.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError):
+            continue
+        if file.suffix == ".properties":
+            value = next(
+                (
+                    match[1]
+                    for line in text.splitlines()
+                    if (match := _SPRING_PROPERTY.fullmatch(_spring_line(line)))
+                ),
+                None,
+            )
+        else:
+            value = _yaml_context_path(text)
+        if value is not None:
+            value = _SPRING_PLACEHOLDER.sub(lambda match: match[1] or "", _unquote(value))
+            return normalize_base_path(_unquote(value)) or None
+    return None
 
 
 def validate_workspace_path(path: str | Path, allowed_roots: list[Path] | None = None) -> Path:
@@ -203,7 +317,7 @@ def _build_service(
         explicit_env.update(expanded)
         lookup_env.update(expanded)
     data["env"] = explicit_env
-    for key in ("command", "args", "cwd", "before_start"):
+    for key in ("command", "args", "cwd", "before_start", "base_path", "urls", "url_host"):
         if key in data:
             data[key] = _expand(data[key], lookup_env, workspace)
     data["cwd"] = str((workspace / Path(data.get("cwd") or ".").expanduser()).resolve())

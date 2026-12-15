@@ -12,8 +12,20 @@ import psutil
 import pytest
 
 from zed_runner_mcp.logs import LogHub
-from zed_runner_mcp.models import DebugSpec, ReadyCheckSpec, ServiceSpec, ServiceStatus
-from zed_runner_mcp.process_manager import ProcessSupervisor
+from zed_runner_mcp.models import (
+    DebugSpec,
+    ListeningPort,
+    ReadyCheckSpec,
+    ServiceRuntimeState,
+    ServiceSpec,
+    ServiceStatus,
+)
+from zed_runner_mcp.process_manager import (
+    ProcessSupervisor,
+    collect_listening_ports,
+    derive_service_endpoints,
+    enrich_state,
+)
 
 _IDLE = "import time; time.sleep(60)"
 
@@ -109,6 +121,156 @@ async def test_real_readiness_probes(
     process = psutil.Process(state.current_run.pid)
     assert (await supervisor.stop(tmp_path, service))["status"] == ServiceStatus.STOPPED
     await _until(lambda: _gone(process))
+
+
+async def test_collects_real_child_listeners(
+    tmp_path: Path, supervisor: ProcessSupervisor
+) -> None:
+    script = dedent("""
+        import json
+        import os
+        import socket
+        import time
+
+        sockets = [socket.socket() for _ in range(3)]
+        for listener in sockets:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+        print("READY " + json.dumps([os.getpid(), *[s.getsockname()[1] for s in sockets]]))
+        time.sleep(60)
+    """)
+    service = _service(
+        "api",
+        "import subprocess, sys\n"
+        f"subprocess.run([sys.executable, '-u', '-c', {script!r}], check=True)\n",
+        ready_check=ReadyCheckSpec(log_regex="^READY", interval_sec=0.05),
+    )
+    result = await supervisor.start(tmp_path, service, wait_timeout_sec=8)
+    assert result["status"] == ServiceStatus.READY, result
+    child, service_port, debug_port, other_port = json.loads(
+        result["log_tail"].split("READY ", 1)[1]
+    )
+    service.ready_check.tcp_port = service_port
+    service.debug = DebugSpec(port=debug_port)
+    state = supervisor.get_state(tmp_path, service.id)
+
+    if sys.platform == "darwin":
+        try:
+            psutil.Process(child).net_connections(kind="tcp")
+        except psutil.AccessDenied:
+            pytest.skip("OS denied access to subprocess socket information")
+    assert collect_listening_ports(None, service) == []
+    ports = collect_listening_ports(state.current_run.pid, service, mode="debug")
+    assert [(item.port, item.role) for item in ports] == [
+        (service_port, "service"),
+        (other_port, "other"),
+        (debug_port, "debug"),
+    ]
+    assert all(item.host == "127.0.0.1" and item.pid == child for item in ports)
+    assert all(item.process_name for item in ports)
+
+
+def test_derive_endpoints_follows_priority_and_merges_duplicate_liveness() -> None:
+    service = _service(
+        "api",
+        base_path=" app/ ",
+        ports=[8080, 8081],
+        urls=["HTTP://LOCALHOST:8080/app", "https://example.test/docs"],
+        ready_check=ReadyCheckSpec(http_url="http://[::]:8080/health", tcp_port=8082),
+    )
+    listeners = [
+        ListeningPort(port=8080, host="127.0.0.1"),
+        ListeningPort(port=8083, host="0.0.0.0", role="other"),
+        ListeningPort(port=9229, host="127.0.0.1", role="debug"),
+    ]
+    endpoints = derive_service_endpoints(
+        service,
+        ServiceStatus.STARTING,
+        listeners,
+        ["http://localhost:8080/App", "http://localhost:8083/app"],
+        detected_base_path="/ignored",
+    )
+    assert [(ep.url, ep.source, ep.label, ep.live) for ep in endpoints] == [
+        ("HTTP://LOCALHOST:8080/app", "config", "Service", True),
+        ("https://example.test/docs", "config", "Service", False),
+        ("http://localhost:8083/app", "config", "Service", True),
+        ("http://localhost:8080/health", "ready_check", "Health", False),
+        ("http://localhost:8080/App", "log", "Detected", False),
+        ("http://localhost:8081/app", "config", "Service", False),
+        ("http://localhost:8082/app", "config", "Service", False),
+    ]
+    assert endpoints[0].port == 8080 and endpoints[1].port is None
+
+    service.urls = []
+    ready = derive_service_endpoints(
+        service, ServiceStatus.READY, listeners, ["https://example.test/live"]
+    )
+    assert ready[0].url == "http://localhost:8080/app"
+    assert next(ep for ep in ready if ep.label == "Health").live
+    assert next(ep for ep in ready if ep.source == "log").live
+    assert not next(ep for ep in ready if ep.port == 8081).live
+
+
+def test_enrich_state_detects_spring_context_without_mutating_snapshot(tmp_path: Path) -> None:
+    resources = tmp_path / "src" / "main" / "resources"
+    resources.mkdir(parents=True)
+    (resources / "application.properties").write_text(
+        "server.servlet.context-path=/app\n", encoding="utf-8"
+    )
+    state = ServiceRuntimeState(spec=_service("api", cwd=str(tmp_path), ports=[8080]))
+    (endpoint,) = enrich_state(state).endpoints
+    assert (endpoint.url, endpoint.source, endpoint.live) == (
+        "http://localhost:8080/app", "framework", False,
+    )
+    assert state.endpoints == [] and state.spec.base_path is None
+
+    state.spec.base_path = "/"
+    (endpoint,) = enrich_state(state).endpoints
+    assert (endpoint.url, endpoint.source) == ("http://localhost:8080", "config")
+
+
+async def test_detects_and_bounds_startup_urls(
+    tmp_path: Path, supervisor: ProcessSupervisor
+) -> None:
+    service = _service(
+        "api",
+        """
+        import time
+
+        print(" A request mentioned https://example.test/ignored")
+        print("  \\x1b[32mLocal: http://0.0.0.0:5173/\\x1b[0m  ")
+        print("Server running on http://127.0.0.1:5173/")
+        print("Server listening on http://[::]:3000/demo")
+        print("Server listening on http://:::3001/demo")
+        print("Tomcat started on port(s): 8080 (http) with context path '/app/'")
+        print("Tomcat started on port 8081 (http)")
+        for index in range(12):
+            print(f"Local: http://localhost:8000/{index}")
+        print("READY")
+        time.sleep(60)
+        """,
+        ready_check=ReadyCheckSpec(log_regex="^READY", interval_sec=0.05),
+        url_host="dev.local",
+    )
+    result = await supervisor.start(tmp_path, service, wait_timeout_sec=8)
+    assert result["status"] == ServiceStatus.READY, result
+    expected = [
+        "http://dev.local:5173/",
+        "http://dev.local:3000/demo",
+        "http://dev.local:3001/demo",
+        "http://dev.local:8080/app",
+        "http://dev.local:8081",
+        *(f"http://localhost:8000/{index}" for index in range(5)),
+    ]
+    active = supervisor.get_state(tmp_path, service.id)
+    assert active.current_run.detected_urls == expected
+    assert all(ep.live for ep in enrich_state(active).endpoints)
+
+    await supervisor.stop(tmp_path, service)
+    stopped = enrich_state(supervisor.get_state(tmp_path, service.id))
+    assert stopped.listening_ports == []
+    assert [ep.url for ep in stopped.endpoints] == expected
+    assert all(ep.source == "log" and not ep.live for ep in stopped.endpoints)
 
 
 async def test_stop_kills_parent_and_grandchild(

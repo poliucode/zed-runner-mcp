@@ -1,14 +1,29 @@
 import asyncio
 import os
 import sys
+from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ResourceError, ToolError
+from mcp.types import CallToolResult
 
+from zed_runner_mcp import server
+from zed_runner_mcp.client import DaemonClient
+from zed_runner_mcp.models import (
+    DaemonStatus,
+    ListeningPort,
+    PanelSnapshot,
+    PanelSummary,
+    PanelWorkspaceSnapshot,
+    ServiceRuntimeState,
+    ServiceSpec,
+    ServiceStatus,
+)
 from zed_runner_mcp.server import create_mcp_server
 
 _TOOLS = {
@@ -26,7 +41,15 @@ _TOOLS = {
     "inspect_zed_config",
     "open_in_zed",
     "daemon_health",
+    "open_runner_panel",
+    "app_panel_snapshot",
+    "app_service_action",
+    "app_read_logs",
+    "app_open_in_zed",
+    "app_open_url",
 }
+
+_PANEL_URI = "ui://zed-runner/panel.html"
 
 
 async def _call(mcp: MCPServer, tool: str, **arguments: Any) -> Any:
@@ -121,6 +144,162 @@ async def test_strict_allowlist_cannot_be_bypassed_with_caller(runner: Any) -> N
             service_id=runner.service_id,
             caller="local",
         )
+
+
+async def test_panel_resource(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    override = tmp_path / "panel.html"
+    html = "<!doctype html><title>Zed Runner fixture</title>"
+    override.write_text(html, encoding="utf-8")
+    monkeypatch.setenv("ZED_RUNNER_APP_HTML", str(override))
+
+    mcp = create_mcp_server()
+    (resource,) = [
+        resource for resource in await mcp.list_resources() if str(resource.uri) == _PANEL_URI
+    ]
+    assert resource.mime_type == "text/html;profile=mcp-app"
+    assert resource.meta == {"ui": {"prefersBorder": False}}
+    (contents,) = await mcp.read_resource(_PANEL_URI)
+    assert contents.content == html
+
+    monkeypatch.setenv("ZED_RUNNER_APP_HTML", str(tmp_path / "missing.html"))
+    packaged = Path(server.__file__).with_name("assets") / "panel.html"
+    if packaged.is_file():
+        (contents,) = await mcp.read_resource(_PANEL_URI)
+        assert contents.content == packaged.read_text(encoding="utf-8")
+        assert "<!doctype html>" in contents.content.lower()
+        assert "default-src 'none'" in contents.content
+    else:
+        with pytest.raises(ResourceError, match="npm run build"):
+            await mcp.read_resource(_PANEL_URI)
+
+
+async def test_panel_entrypoints_and_visible_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "visible"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    snapshot = PanelSnapshot(
+        daemon=DaemonStatus(
+            pid=100, host="127.0.0.1", port=1234, started_at="2026-01-01T00:00:00Z",
+            version="0.1.0", active_services=0,
+        ),
+        generated_at="2026-01-01T00:00:00Z",
+        summary=PanelSummary(total=2, workspaces_total=2),
+        workspaces=[
+            PanelWorkspaceSnapshot(
+                name=path.name,
+                workspace_path=str(path),
+                services=[
+                    ServiceRuntimeState(
+                        spec=ServiceSpec(id="api", label="API", command="python"),
+                        status=state,
+                        listening_ports=[ListeningPort(port=8080, host="127.0.0.1")],
+                    )
+                ],
+            )
+            for path, state in ((root, ServiceStatus.READY), (outside, ServiceStatus.FAILED))
+        ],
+    )
+    get_snapshot = AsyncMock(return_value=snapshot)
+    monkeypatch.setattr(DaemonClient, "get_panel_snapshot", get_snapshot)
+    mcp = create_mcp_server(allowed_roots=[root], read_only=True, strict_allowlist=True)
+    tools = {tool.name: tool for tool in await mcp.list_tools()}
+    assert set(tools) == _TOOLS
+    opener = tools["open_runner_panel"]
+    assert opener.title == "Zed Runner"
+    assert opener.meta["ui"]["resourceUri"] == _PANEL_URI
+    assert opener.meta["com.google.antigravity/ui"]["entrypoints"] == [
+        {"type": "aux_pane", "title": "Zed Runner", "hideFloatingComposer": True},
+        {"type": "global", "title": "Zed Runner"},
+    ]
+    for name, tool in tools.items():
+        if name.startswith("app_"):
+            assert tool.meta["ui"]["visibility"] == ["app"]
+
+    result = await mcp.call_tool("open_runner_panel", {})
+    assert isinstance(result, CallToolResult) and "Zed Runner" in result.content[0].text
+    view = PanelSnapshot.model_validate(result.structured_content)
+    assert view.read_only
+    assert [ws.workspace_path for ws in view.workspaces] == [str(root)]
+    assert view.summary == PanelSummary(
+        total=1, ready=1, workspaces_total=1, listening_ports_total=1
+    )
+    get_snapshot.assert_awaited_once_with(
+        workspace_path=None, include_zed=True, strict_allowlist=True,
+    )
+    filtered = await _call(mcp, "app_panel_snapshot", workspace_path=str(root), include_zed=False)
+    assert PanelSnapshot.model_validate(filtered) == view
+    get_snapshot.assert_awaited_with(
+        workspace_path=root.resolve(), include_zed=False, strict_allowlist=True,
+    )
+    with pytest.raises(ToolError, match="outside the allowed roots"):
+        await _call(mcp, "app_panel_snapshot", workspace_path=str(outside))
+    assert snapshot.summary.total == 2 and not snapshot.read_only
+
+
+async def test_panel_action_and_open_zed_enforce_workspace_and_mutation_limits(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "inside"
+    root.mkdir()
+    restricted = create_mcp_server(read_only=True, allowed_roots=[root])
+    for action in ("start", "debug", "restart", "stop"):
+        with pytest.raises(ToolError, match="read-only"):
+            await _call(
+                restricted, "app_service_action", workspace_path=str(root),
+                service_id="api", action=action,
+            )
+    mcp = create_mcp_server(allowed_roots=[root])
+    with pytest.raises(ToolError, match="outside the allowed roots"):
+        await _call(
+            mcp,
+            "app_service_action",
+            workspace_path=str(tmp_path),
+            service_id="api",
+            action="start",
+        )
+    with pytest.raises(ToolError, match="outside the allowed roots"):
+        await _call(mcp, "app_open_in_zed", target_path=str(tmp_path / "outside.log"))
+
+
+async def test_panel_debug_action_switches_mode_and_reads_redacted_logs(runner: Any) -> None:
+    mcp = create_mcp_server(allowed_roots=[runner.workspace], strict_allowlist=True)
+    service = {"workspace_path": str(runner.workspace), "service_id": runner.service_id}
+    started = await _call(mcp, "app_service_action", **service, action="start")
+    debug = await _call(mcp, "app_service_action", **service, action="debug")
+    assert started["run_id"] != debug["run_id"]
+    state = await _call(mcp, "get_service_status", **service)
+    assert state["current_run"]["mode"] == "debug"
+    assert state["current_run"]["caller"] == "antigravity-panel"
+    logs = await _call(mcp, "app_read_logs", **service, run_id=started["run_id"], mode="errors")
+    assert "ERROR sample token=[REDACTED]" in logs["lines"]
+    stopped = await _call(mcp, "app_service_action", **service, action="stop", force=True)
+    assert stopped["status"] == "stopped"
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["file:///etc/passwd", "javascript:alert(1)", "", "http://", "http://[::",
+     "http://localhost/contains space", "http://localhost/\tcontrol"],
+)
+async def test_panel_open_url_rejects_invalid_urls(
+    url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    browser = Mock()
+    monkeypatch.setattr(server.webbrowser, "open", browser)
+    with pytest.raises(ToolError, match="Expected an HTTP or HTTPS URL"):
+        await _call(create_mcp_server(), "app_open_url", url=url)
+    browser.assert_not_called()
+
+
+async def test_panel_open_url_opens_http_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    browser = Mock(return_value=True)
+    monkeypatch.setattr(server.webbrowser, "open", browser)
+    url = "http://localhost:8080/demo"
+    assert await _call(create_mcp_server(), "app_open_url", url=url) == {"url": url, "opened": True}
+    browser.assert_called_once_with(url, 2)
 
 
 async def test_mcp_stdio_connects_to_shared_daemon_with_clean_protocol_output(runner: Any) -> None:

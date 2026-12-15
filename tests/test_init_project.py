@@ -36,7 +36,9 @@ def test_init_multi_module_maven(tmp_path: Path) -> None:
     resources = module / "src" / "main" / "resources"
     resources.mkdir()
     (resources / "application.yaml").write_text(
-        "management:\n  server:\n    port: 9000\nserver:\n  port: 8088\n", encoding="utf-8"
+        "management:\n  server:\n    port: 9000\n"
+        "server:\n  port: 8088\n  servlet:\n    context-path: /demo/\n",
+        encoding="utf-8",
     )
     library = tmp_path / "library"
     library.mkdir()
@@ -50,6 +52,7 @@ def test_init_multi_module_maven(tmp_path: Path) -> None:
     assert service.command == "mvn"
     assert service.args == ["spring-boot:run", "-DskipTests", "-Djacoco.skip=true"]
     assert service.ports == [8088] and service.ready_check.tcp_port == 8088
+    assert service.base_path == "/demo"
     assert service.mirror_log_to_zed and service.debug.port == 5005
     (attach,) = json.loads((tmp_path / ".zed" / "debug.json").read_text(encoding="utf-8"))
     assert attach["adapter"] == "Java" and attach["port"] == 5005
@@ -63,6 +66,11 @@ def test_init_gradle_uses_platform_wrapper(tmp_path: Path, boot: bool) -> None:
         'plugins { id("org.springframework.boot") }' if boot else 'plugins { id("application") }'
     )
     (tmp_path / "build.gradle.kts").write_text(script, encoding="utf-8")
+    resources = tmp_path / "src" / "main" / "resources"
+    resources.mkdir(parents=True)
+    (resources / "application.properties").write_text(
+        "server.servlet.context-path=/app\n", encoding="utf-8"
+    )
     init_workspace(tmp_path)
     (service,) = load_workspace_services(tmp_path)
     if os.name == "nt":
@@ -71,6 +79,7 @@ def test_init_gradle_uses_platform_wrapper(tmp_path: Path, boot: bool) -> None:
         assert service.command == "./gradlew"
     assert service.args == (["bootRun"] if boot else ["run"])
     assert service.ports == ([8080] if boot else [])
+    assert service.base_path == ("/app" if boot else None)
 
 
 @pytest.mark.parametrize(

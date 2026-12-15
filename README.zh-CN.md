@@ -59,7 +59,15 @@ zed-runner watch --workspace /path/to/workspace
 
 `init` 会识别 Maven 和 Spring Boot（包括 Maven 模块）、Gradle、提供 `dev` 或 `start` 脚本的 Node 项目（包括 Vite 和 Next.js）、Python 和 FastAPI，以及 Go。检测到服务时会生成 `.zed/tasks.json` 和 `.zed/runner.toml`，有调试器附加设置时还会生成 `.zed/debug.json`。请检查生成的命令和端口是否适合项目。已有文件默认跳过，`--force` 可覆盖。`--dry-run` 仅输出计划和生成内容。未忽略 `.zed/logs/` 时，命令会给出提醒。
 
-可在 Zed 底部终端或任意终端运行 `watch`。面板显示服务状态、运行模式、PID、端口、调用方和最近的错误，并展示一个服务的近期日志。`--service ID` 选择要查看日志的服务，状态表仍显示全部服务。默认选择第一个有当前运行记录的服务，若都没有则选择第一个服务。默认每秒刷新并请求末尾 20 行日志。可用 `--interval SEC` 指定大于 0 的有限刷新间隔，用 `--tail N` 指定非负日志行数，或用 `--once` 查看一次快照。按 Ctrl+C 退出。
+可在 Zed 底部终端或任意终端运行 `watch`。面板显示服务状态、运行模式、PID、端口、调用方和最近的错误，并展示一个服务的近期日志。`--service ID` 选择要查看日志的服务，状态表仍显示全部服务。默认选择第一个有当前运行记录的服务，若都没有则选择第一个服务。交互式终端下使用备用屏幕并按当前终端高度自动调整默认日志行数（`--once` 或非 TTY 下默认 20 行）。可用 `--interval SEC` 指定大于 0 的有限刷新间隔，用 `--tail N` 指定非负日志行数，或用 `--once` 查看一次快照。按 Ctrl+C 退出。
+
+### Antigravity 右侧交互面板（MCP App）
+
+`zed-runner-mcp` 内置单文件 [SEP-1865 MCP App](https://github.com/modelcontextprotocol/ext-apps) 面板（`ui://zed-runner/panel.html`，通过 `open_runner_panel` 注册为 Antigravity 右侧 `aux_pane` 的 `+` 标签页入口与左侧 `global` 入口）：
+
+- 展示多工作区服务状态统计（`Ready / Running`、`Starting`、`Failed`、`Stopped`）、PID、运行时长、进程树实时监听端口徽章（`LIVE` / `DEBUG`）与可点击的完整服务链接（默认采用 `http://localhost:<port><base_path>`）。
+- 支持一键即时触发 `Start`、`Debug`、`Restart`、`Stop` 操作，底部自带可折叠的 `Raw` / `Errors` 日志抽屉、`Open in Zed` 以及**发送报错给对话 AI 排查**按钮。
+- 打包产物已预编译到 `src/zed_runner_mcp/assets/panel.html`，Python 安装零 Node.js 运行时依赖。如需自定义前端，可在 `ui/` 下运行 `npm install && npm run build`（或通过 `ZED_RUNNER_APP_HTML` 指定开发中的 HTML 文件）。
 
 ## 客户端配置
 
@@ -165,7 +173,7 @@ zed-runner-mcp --transport streamable-http --host 127.0.0.1 --port 8765
 | 配置表 | 字段与默认值 |
 | --- | --- |
 | `[runner]` | `strict_allowlist`（默认关闭）、`env_file`（默认尝试使用工作区中已有的 `.env`）、`mirror_log_to_zed`（默认 `false`）。 |
-| `[services.<id>]` | `task_label`、`label`（默认使用任务标签或 ID）、`command`、`args`（默认 `[]`）、`cwd`（默认为工作区目录）、`env`（字符串映射）、`env_file`（覆盖运行器默认值）、`allow_concurrent_runs`（默认 `false`）、`ports`（默认 `[]`，启动前检查冲突）、`graceful_timeout_sec`（默认 `5.0`）、`depends_on`（服务 ID 列表，默认 `[]`）、`before_start`（启动前钩子，默认 `[]`）、`allow_agent_control`（非严格模式下默认 `true`）、`mirror_log_to_zed`（继承运行器默认值）、`encoding`（默认 `"utf-8"`）、`error_regex`（可选）。 |
+| `[services.<id>]` | `task_label`、`label`（默认使用任务标签或 ID）、`command`、`args`（默认 `[]`）、`cwd`（默认为工作区目录）、`env`（字符串映射）、`env_file`（覆盖运行器默认值）、`allow_concurrent_runs`（默认 `false`）、`ports`（默认 `[]`，启动前检查冲突）、`base_path`（可选 URL 路径前缀如 `"/api"`，未设置时对 Spring Boot 自动识别 `server.servlet.context-path`）、`url_host`（默认 `"localhost"`）、`urls`（显式配置的服务地址列表，默认 `[]`）、`graceful_timeout_sec`（默认 `5.0`）、`depends_on`（服务 ID 列表，默认 `[]`）、`before_start`（启动前钩子，默认 `[]`）、`allow_agent_control`（非严格模式下默认 `true`）、`mirror_log_to_zed`（继承运行器默认值）、`encoding`（默认 `"utf-8"`）、`error_regex`（可选）。 |
 | `[services.<id>.ready_check]` | `http_url`、`http_status`（默认 `200`）、`http_json_field`（点号分隔的键路径）、`http_json_value`（预期值）、`tcp_host`（默认 `"127.0.0.1"`）、`tcp_port`、`log_regex`、`timeout_sec`（默认 `30.0`）、`interval_sec`（默认 `0.5`）。配置的探针都通过后，服务才进入就绪状态。 |
 | `[services.<id>.debug]` | `port`（调试模式下检查端口冲突）、`extra_args`（调试启动时追加，默认 `[]`）、`extra_env`（调试启动时覆盖环境变量）、`adapter_type`（可显式指定，也可由可执行文件推断）、`request_name`（生成的附加配置默认使用 `"attach"`）。应用需通过自身的参数或环境变量开启调试端口。 |
 
@@ -208,6 +216,7 @@ zed-runner-mcp --transport streamable-http --host 127.0.0.1 --port 8765
 | `inspect_zed_config` | — | 检查 Zed 的上下文服务器和代理服务器配置，凭据字段会被遮蔽。 |
 | `open_in_zed` | `target_path`, `line=null` | 在 Zed 中打开目录或文件，打开文件时可指定行号。 |
 | `daemon_health` | — | 查看守护进程状态和活动服务数量，必要时自动启动守护进程。 |
+| `open_runner_panel` | `workspace_path=null` | 打开交互式 MCP App 服务管理面板（`ui://zed-runner/panel.html`，支持 Antigravity `aux_pane` 与 `global` 入口）。面板内部 `app_*` 工具标记了 `visibility: ["app"]`。 |
 
 启动和重启会返回 `status`、`operation_id`、`run_id` 和 `log_tail`。如果 `status="starting"`，用 `get_operation` 轮询，直到操作进入 `succeeded`、`failed` 或 `timeout`。增量读取日志时，将返回的 `next_cursor` 作为下次请求的 `cursor`，并使用同一个具体 `run_id`。首次读取可用 `"current"` 或 `"previous"` 选择运行记录，也可直接指定仍保留的运行 ID。
 

@@ -11,7 +11,8 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -20,16 +21,23 @@ from pydantic import ValidationError
 
 from ._ipc import atomic_replace
 from ._process_tree import ProcessTree, matching_process, spawn_tree
-from .config import load_workspace_services, validate_workspace_path
+from .config import (
+    detect_spring_context_path,
+    load_workspace_services,
+    normalize_base_path,
+    validate_workspace_path,
+)
 from .logs import LogHub, redact_secrets, strip_ansi
 from .models import (
     AuditEvent,
     HookCommand,
+    ListeningPort,
     OperationRecord,
     OperationStatus,
     ReadyCheckSpec,
     RunMode,
     RunRecord,
+    ServiceEndpoint,
     ServiceRuntimeState,
     ServiceSpec,
     ServiceStatus,
@@ -37,6 +45,18 @@ from .models import (
 
 _Key = tuple[Path, str]
 _LIVE = {ServiceStatus.STARTING, ServiceStatus.RUNNING, ServiceStatus.READY, ServiceStatus.STOPPING}
+
+_ENDPOINT_LIVE = {ServiceStatus.RUNNING, ServiceStatus.READY}
+_PORT_ROLE_PRIORITY = {"service": 0, "other": 1, "debug": 2}
+_STARTUP_URL = re.compile(r"\b(?:Local:\s+|running on\s+|listening on\s+)(https?://\S+)", re.I)
+_TOMCAT_STARTED = re.compile(
+    r"\bTomcat started on port(?:\(s\))?:?\s+(\d+)"
+    r"(?:.*?\bwith context path '([^']*)')?",
+    re.I,
+)
+_URL_ORIGIN = re.compile(r"^[a-z][a-z0-9+.-]*://[^/?#]*", re.I)
+_UNBRACKETED_WILDCARD = re.compile(r"^(https?://)::(?=[:/?#]|$)", re.I)
+_WILDCARD_HOSTS = {"0.0.0.0", "::"}
 
 
 class OperationResult(TypedDict):
@@ -192,6 +212,189 @@ async def _ready_probe(
             return False
         value = value[component]
     return value == check.http_json_value
+
+
+def _configured_ports(spec: ServiceSpec) -> list[int]:
+    if spec.ready_check and spec.ready_check.tcp_port is not None:
+        return [*spec.ports, spec.ready_check.tcp_port]
+    return spec.ports
+
+
+def collect_listening_ports(
+    pid: int | None, spec: ServiceSpec, mode: RunMode = "run"
+) -> list[ListeningPort]:
+    """Inspect TCP listeners owned by a service process and its descendants."""
+    if pid is None:
+        return []
+    try:
+        proc = psutil.Process(pid)
+    except (psutil.Error, OSError):
+        return []
+
+    processes = [proc]
+    with suppress(psutil.Error, OSError):
+        processes.extend(proc.children(recursive=True))
+
+    configured = set(_configured_ports(spec))
+    # A configured debug port can be open even when the service was launched in run mode.
+    debug_port = spec.debug.port if spec.debug else None
+    listeners: dict[int, ListeningPort] = {}
+    address_priorities: dict[int, int] = {}
+    for process in processes:
+        try:
+            connections = process.net_connections(kind="tcp")
+        except (psutil.Error, OSError):
+            continue
+        process_name = None
+        with suppress(psutil.Error, OSError):
+            process_name = process.name()
+        for conn in connections:
+            if conn.status != psutil.CONN_LISTEN or not conn.laddr:
+                continue
+            host, port = conn.laddr
+            if host == "127.0.0.1":
+                priority = 0
+            elif host == "0.0.0.0":
+                priority = 1
+            else:
+                priority = 2 if conn.family == socket.AF_INET else 3
+            if priority >= address_priorities.get(port, 4):
+                continue
+            if port == debug_port:
+                role = "debug"
+            elif port in configured:
+                role = "service"
+            else:
+                role = "other"
+            listeners[port] = ListeningPort(
+                port=port, host=host, pid=process.pid, process_name=process_name, role=role
+            )
+            address_priorities[port] = priority
+    return sorted(listeners.values(), key=lambda item: (_PORT_ROLE_PRIORITY[item.role], item.port))
+
+
+def _url_host(host: str) -> str:
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
+def _rewrite_url_host(url: str, host: str, *, from_log: bool = False) -> str:
+    url = _UNBRACKETED_WILDCARD.sub(r"\1[::]", url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    netloc = parts.netloc.rsplit("@", 1)[-1] if from_log else parts.netloc
+    if parts.hostname in _WILDCARD_HOSTS or (from_log and parts.hostname == "127.0.0.1"):
+        userinfo, at, address = netloc.rpartition("@")
+        if address.startswith("["):
+            port_suffix = address.partition("]")[2]
+        else:
+            _, colon, port = address.partition(":")
+            port_suffix = colon + port
+        netloc = f"{userinfo}{at}{_url_host(host)}{port_suffix}"
+    return parts._replace(netloc=netloc).geturl() if netloc != parts.netloc else url
+
+
+def _startup_url(line: str, host: str) -> str | None:
+    if match := _STARTUP_URL.search(line):
+        return redact_secrets(_rewrite_url_host(match[1], host, from_log=True))
+    if match := _TOMCAT_STARTED.search(line):
+        port = match[1]
+        if len(port) <= 5 and 1 <= int(port) <= 65535:
+            return f"http://{_url_host(host)}:{port}{normalize_base_path(match[2])}"
+    return None
+
+
+def _endpoint_port(url: str) -> int | None:
+    with suppress(ValueError):
+        return urlsplit(url).port or None
+    return None
+
+
+def derive_service_endpoints(
+    spec: ServiceSpec,
+    status: ServiceStatus,
+    listening_ports: list[ListeningPort],
+    detected_urls: list[str],
+    *,
+    detected_base_path: str | None = None,
+) -> list[ServiceEndpoint]:
+    """Combine configured, observed, and inferred URLs in display order."""
+    host = _url_host(spec.url_host)
+    base_path = normalize_base_path(
+        spec.base_path if spec.base_path is not None else detected_base_path
+    )
+    inferred_source: Literal["config", "framework", "port"] = "port"
+    if spec.base_path:
+        inferred_source = "config"
+    elif spec.base_path is None and detected_base_path:
+        inferred_source = "framework"
+    is_live = status in _ENDPOINT_LIVE
+    live_ports = {item.port for item in listening_ports}
+    live_service_ports = {item.port for item in listening_ports if item.role != "debug"}
+    endpoints: dict[str, ServiceEndpoint] = {}
+
+    def add(
+        url: str,
+        source: Literal["config", "ready_check", "framework", "log", "port"],
+        live: bool,
+        port: int | None,
+        label: str = "Service",
+    ) -> None:
+        origin = _URL_ORIGIN.match(url)
+        key = origin[0].lower() + url[origin.end() :] if origin else url
+        if key in endpoints:
+            endpoints[key].live |= live
+        else:
+            endpoints[key] = ServiceEndpoint(
+                url=url, port=port, label=label, source=source, live=live
+            )
+
+    for url in spec.urls:
+        port = _endpoint_port(url)
+        add(url, "config", is_live or port in live_ports, port)
+    for listener in listening_ports:
+        if listener.role != "debug":
+            add(f"http://{host}:{listener.port}{base_path}", inferred_source, True, listener.port)
+    if spec.ready_check and spec.ready_check.http_url:
+        url = _rewrite_url_host(spec.ready_check.http_url, host)
+        add(url, "ready_check", is_live, _endpoint_port(url), "Health")
+    for url in detected_urls:
+        add(url, "log", is_live, _endpoint_port(url), "Detected")
+    for port in _configured_ports(spec):
+        if not is_live or port not in live_service_ports:
+            add(f"http://{host}:{port}{base_path}", inferred_source, False, port)
+    return list(endpoints.values())
+
+
+def enrich_state(state: ServiceRuntimeState) -> ServiceRuntimeState:
+    """Add panel metadata to a service snapshot."""
+    listening_ports = []
+    if state.current_run and state.status in _LIVE:
+        run = state.current_run
+        listening_ports = collect_listening_ports(run.pid, state.spec, run.mode)
+        detected_urls = run.detected_urls
+    else:
+        detected_urls = state.last_run.detected_urls if state.last_run else []
+
+    base_path = None
+    if state.spec.base_path is None and state.spec.cwd is not None:
+        cwd = Path(state.spec.cwd)
+        with suppress(OSError):
+            if cwd.is_dir():
+                base_path = detect_spring_context_path(cwd)
+    return state.model_copy(
+        update={
+            "listening_ports": listening_ports,
+            "endpoints": derive_service_endpoints(
+                state.spec,
+                state.status,
+                listening_ports,
+                detected_urls,
+                detected_base_path=base_path,
+            ),
+        }
+    )
 
 
 class ProcessSupervisor:
@@ -599,8 +802,17 @@ class ProcessSupervisor:
             if not chunk:
                 break
             output = _decode_output(chunk, run.spec.encoding)
-            if run.log_regex is not None and not run.log_ready:
-                run.log_ready = bool(run.log_regex.search(strip_ansi(output.rstrip("\r\n"))))
+            log_regex = run.log_regex if not run.log_ready else None
+            detected_urls = run.record.detected_urls
+            capture_url = run.record.pid is not None and len(detected_urls) < 10
+            if log_regex is not None or capture_url:
+                line = strip_ansi(output.rstrip("\r\n"))
+                if log_regex is not None:
+                    run.log_ready = bool(log_regex.search(line))
+                if capture_url:
+                    url = _startup_url(line.strip(), run.spec.url_host)
+                    if url is not None and url not in detected_urls:
+                        detected_urls.append(url)
             self.log_hub.append(log_path, output, mirror_path=mirror)
 
     async def _run_hook(

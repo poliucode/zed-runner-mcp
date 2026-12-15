@@ -11,7 +11,7 @@ import psutil
 import pytest
 
 from zed_runner_mcp.client import DaemonClient, DaemonError, resolve_state_dir
-from zed_runner_mcp.models import ServiceRuntimeState, ServiceStatus
+from zed_runner_mcp.models import PanelSnapshot, PanelSummary, ServiceRuntimeState, ServiceStatus
 
 
 async def _exited(process: psutil.Process) -> None:
@@ -44,6 +44,7 @@ async def test_lazy_spawn_auth_shared_service_and_shutdown(runner: Any) -> None:
             ("GET", "/audit"),
             ("GET", "/workspaces"),
             ("POST", "/services/start"),
+            ("POST", "/panel/snapshot"),
             ("POST", "/logs/read"),
             ("POST", "/zed/open"),
             ("GET", "/zed/config"),
@@ -98,6 +99,108 @@ async def test_lazy_spawn_auth_shared_service_and_shutdown(runner: Any) -> None:
     await asyncio.gather(_exited(daemon), _exited(child))
     assert not info_path.exists()
     assert not await first.is_running()
+
+
+async def test_panel_snapshot_aggregates_active_explicit_and_zed_workspaces(runner: Any) -> None:
+    client = runner.client
+    root = runner.workspace.parent
+    (runner.workspace / "demo.py").write_text(
+        "import socket, time\n"
+        'with socket.socket() as listener:\n'
+        '    listener.bind(("127.0.0.1", 0))\n'
+        "    listener.listen()\n"
+        '    print(f"Local: http://0.0.0.0:{listener.getsockname()[1]}/app")\n'
+        '    print("READY")\n'
+        "    time.sleep(120)\n",
+        encoding="utf-8",
+    )
+    explicit = root / "explicit"
+    recent = root / "recent"
+    older = root / "older"
+    invalid = root / "invalid"
+    ignored = root / "ignored"
+    ignored.mkdir()
+    for path in (explicit, recent, older, invalid):
+        (path / ".zed").mkdir(parents=True)
+    (explicit / ".zed" / "tasks.json").write_text(
+        '[{"label": "Task", "command": "python"}]', encoding="utf-8"
+    )
+    for path in (recent, older):
+        (path / ".zed" / "runner.toml").write_text(
+            '[services.api]\ncommand = "python"\nports = [8080]\nbase_path = "/app"\n',
+            encoding="utf-8",
+        )
+    (invalid / ".zed" / "runner.toml").write_text(
+        '[services.api]\ncommand = "python"\ncwd = 5\n', encoding="utf-8"
+    )
+
+    db = runner.profile / "db" / "0-stable" / "db.sqlite"
+    db.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("CREATE TABLE workspaces (paths TEXT, timestamp TEXT)")
+        connection.executemany(
+            "INSERT INTO workspaces VALUES (?, ?)",
+            [
+                (str(path), f"2026-01-{day:02d}")
+                for day, path in enumerate(
+                    (older, explicit, recent, invalid, runner.workspace / ".." / "workspace",
+                     ignored), start=1
+                )
+            ],
+        )
+
+    started = await client.start_service(runner.workspace, runner.service_id)
+    assert started["status"] == ServiceStatus.READY, started
+    snapshot = await client.get_panel_snapshot(
+        workspace_path=explicit, strict_allowlist=True,
+    )
+    assert [Path(ws.workspace_path) for ws in snapshot.workspaces] == [
+        runner.workspace, explicit, recent, older,
+    ]
+    active, task_workspace, zed_workspace, _ = snapshot.workspaces
+    assert active.name == runner.workspace.name
+    assert active.channel == "stable" and active.has_tasks_json and active.has_runner_toml
+    assert task_workspace.has_tasks_json and not task_workspace.has_runner_toml
+    assert not task_workspace.services[0].spec.allow_agent_control
+    assert zed_workspace.channel == "stable" and zed_workspace.has_runner_toml
+    (state,) = active.services
+    assert state.spec.env and set(state.spec.env.values()) == {"[REDACTED]"}
+    (url,) = state.current_run.detected_urls
+    assert url.startswith("http://localhost:") and url.endswith("/app")
+    assert any(endpoint.url == url and endpoint.live for endpoint in state.endpoints)
+    assert zed_workspace.services[0].endpoints[0].url == "http://localhost:8080/app"
+    assert snapshot.summary == PanelSummary(
+        total=4, ready=1, stopped=3, workspaces_total=4, active_workspaces=1,
+        listening_ports_total=len(state.listening_ports),
+    )
+    assert snapshot.daemon.active_services == 1
+    assert snapshot.generated_at and not snapshot.read_only
+
+    all_states = await client.get_service_status(runner.workspace)
+    single_state = await client.get_service_status(runner.workspace, runner.service_id)
+    assert all_states == [single_state] == [state]
+
+    info = json.loads((runner.state_dir / "daemon.json").read_text(encoding="utf-8"))
+    async with httpx.AsyncClient(
+        base_url=f"http://{snapshot.daemon.host}:{snapshot.daemon.port}",
+        headers={"Authorization": f"Bearer {info['token']}"},
+        trust_env=False,
+    ) as http:
+        response = await http.post(
+            "/panel/snapshot", json={"workspace_path": str(explicit), "limit": 0}
+        )
+        assert response.status_code == 200
+        raw_snapshot = PanelSnapshot.model_validate(response.json())
+        assert [Path(ws.workspace_path) for ws in raw_snapshot.workspaces] == [
+            runner.workspace, explicit,
+        ]
+        assert raw_snapshot.summary.total == 2
+        invalid_limit = await http.post("/panel/snapshot", json={"limit": 101})
+        assert invalid_limit.status_code == 422
+
+    local = await client.get_panel_snapshot(include_zed=False)
+    assert [Path(ws.workspace_path) for ws in local.workspaces] == [runner.workspace]
+    assert local.workspaces[0].channel == "runner"
 
 
 async def test_idle_waits_for_active_service_and_archives_remain(

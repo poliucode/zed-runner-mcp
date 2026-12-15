@@ -12,7 +12,13 @@ from typing import Any
 from xml.etree import ElementTree
 
 from ._ipc import atomic_replace
-from .config import _task_id, _task_specs, build_zed_debug_attach_config, validate_workspace_path
+from .config import (
+    _task_id,
+    _task_specs,
+    build_zed_debug_attach_config,
+    detect_spring_context_path,
+    validate_workspace_path,
+)
 from .models import DebugSpec, ReadyCheckSpec, ServiceSpec
 
 _SPRING_BOOT = re.compile(
@@ -59,6 +65,7 @@ def _service(
     *,
     cwd: str = ".",
     port: int | None = None,
+    base_path: str | None = None,
     log_regex: str | None = None,
     debug: DebugSpec | None = None,
     timeout: float = 30.0,
@@ -73,6 +80,7 @@ def _service(
         args=args,
         cwd=cwd,
         ports=[port] if port is not None else [],
+        base_path=base_path,
         ready_check=ready,
         debug=debug,
     )
@@ -126,6 +134,7 @@ def _maven_services(workspace: Path) -> list[ServiceSpec]:
                 options,
                 cwd=relative,
                 port=_spring_port(project),
+                base_path=detect_spring_context_path(project),
                 debug=DebugSpec(
                     port=5005,
                     adapter_type="java",
@@ -160,6 +169,7 @@ def _gradle_service(workspace: Path) -> ServiceSpec | None:
             command,
             ["bootRun"],
             port=_spring_port(workspace),
+            base_path=detect_spring_context_path(workspace),
             debug=debug,
             timeout=60,
         )
@@ -260,6 +270,8 @@ def _runner_toml(services: list[ServiceSpec], task_ids: set[str]) -> str:
                 f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in launch.items()
             )
         lines.append(f"ports = {json.dumps(service.ports)}")
+        if service.base_path is not None:
+            lines.append(f"base_path = {json.dumps(service.base_path, ensure_ascii=False)}")
         for name in ("ready_check", "debug"):
             value = getattr(service, name)
             if value is not None:

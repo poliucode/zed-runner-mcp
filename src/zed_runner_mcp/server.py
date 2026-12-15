@@ -1,18 +1,48 @@
 """MCP tools backed by the shared runner daemon."""
 
+import asyncio
+import os
+import urllib.parse
+import webbrowser
 from collections.abc import Awaitable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ResourceError, ToolError
+from mcp.types import CallToolResult, TextContent
 
 from . import __version__
 from .client import DaemonClient, DaemonError
 from .config import validate_workspace_path
-from .models import RunMode
+from .models import PanelSummary, RunMode, ServiceRuntimeState
 
 _T = TypeVar("_T")
+_PANEL_URI = "ui://zed-runner/panel.html"
+_APP_ONLY = {"ui": {"visibility": ["app"]}}
+
+
+def _load_panel_html() -> str:
+    if override := os.environ.get("ZED_RUNNER_APP_HTML"):
+        with suppress(OSError, UnicodeError, ValueError):
+            path = Path(override).expanduser()
+            if path.is_file():
+                return path.read_text(encoding="utf-8")
+    path = Path(__file__).with_name("assets") / "panel.html"
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise RuntimeError(
+            "Zed Runner panel HTML is unavailable. Build it with npm run build in ui/ "
+            "or set ZED_RUNNER_APP_HTML to a readable panel HTML file."
+        ) from error
+
+
+def _panel_result(data: dict[str, Any], text: str) -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)], structured_content=data
+    )
 
 
 async def _invoke(operation: Awaitable[_T]) -> _T:
@@ -65,6 +95,148 @@ def create_mcp_server(
     def require_mutation(tool: str) -> None:
         if read_only:
             raise ToolError(f"{tool} is disabled in read-only mode")
+
+    async def _build_panel_snapshot(
+        workspace_path: str | None = None, include_zed: bool = True
+    ) -> dict[str, Any]:
+        snapshot = await _invoke(
+            client.get_panel_snapshot(
+                workspace_path=workspace(workspace_path) if workspace_path else None,
+                include_zed=include_zed,
+                strict_allowlist=strict_allowlist,
+            )
+        )
+        workspaces = [ws for ws in snapshot.workspaces if visible([ws.workspace_path])]
+        snapshot = snapshot.model_copy(
+            update={
+                "workspaces": workspaces,
+                "summary": PanelSummary.from_workspaces(workspaces),
+                "read_only": read_only,
+            }
+        )
+        return snapshot.model_dump(mode="json")
+
+    @mcp.resource(
+        _PANEL_URI,
+        name="Zed Runner Panel",
+        description="Interactive service status, port, URL, and log dashboard for Zed workspaces.",
+        mime_type="text/html;profile=mcp-app",
+        meta={"ui": {"prefersBorder": False}},
+    )
+    def runner_panel_resource() -> str:
+        try:
+            return _load_panel_html()
+        except RuntimeError as error:
+            raise ResourceError(str(error)) from error
+
+    @mcp.tool(
+        title="Zed Runner",
+        meta={
+            "ui": {"resourceUri": _PANEL_URI},
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    {"type": "aux_pane", "title": "Zed Runner", "hideFloatingComposer": True},
+                    {"type": "global", "title": "Zed Runner"},
+                ],
+            },
+        },
+    )
+    async def open_runner_panel(workspace_path: str | None = None) -> CallToolResult:
+        """Open the interactive workspace and service dashboard."""
+        snapshot = await _build_panel_snapshot(workspace_path)
+        summary = snapshot["summary"]
+        return _panel_result(
+            snapshot,
+            f"Zed Runner: {summary['total']} services across {summary['workspaces_total']} "
+            f"workspaces ({summary['ready']} ready, {summary['running']} running).",
+        )
+
+    @mcp.tool(meta=_APP_ONLY)
+    async def app_panel_snapshot(
+        workspace_path: str | None = None, include_zed: bool = True
+    ) -> CallToolResult:
+        """Refresh the workspace and service dashboard."""
+        snapshot = await _build_panel_snapshot(workspace_path, include_zed)
+        return _panel_result(snapshot, "Zed Runner dashboard refreshed.")
+
+    @mcp.tool(meta=_APP_ONLY)
+    async def app_service_action(
+        workspace_path: str,
+        service_id: str,
+        action: Literal["start", "debug", "restart", "stop"],
+        force: bool = False,
+    ) -> CallToolResult:
+        """Start, debug, restart, or stop a service from the dashboard."""
+        require_mutation("app_service_action")
+        target = workspace(workspace_path)
+        options = {
+            "caller": "antigravity-panel",
+            "strict_allowlist": strict_allowlist,
+            "agent_control": True,
+        }
+        if action == "stop":
+            result = await _invoke(client.stop_service(target, service_id, force=force, **options))
+        elif action == "restart":
+            result = await _invoke(
+                client.restart_service(target, service_id, wait_timeout_sec=2.0, **options)
+            )
+        else:
+            mode: RunMode = "debug" if action == "debug" else "run"
+            launch = client.start_service
+            if mode == "debug":
+                state = await _invoke(
+                    client.get_service_status(target, service_id, strict_allowlist=strict_allowlist)
+                )
+                if isinstance(state, ServiceRuntimeState) and state.current_run is not None:
+                    launch = client.restart_service
+            result = await _invoke(
+                launch(target, service_id, mode=mode, wait_timeout_sec=2.0, **options)
+            )
+        return _panel_result(dict(result), f"{service_id}: {result['status'].value}.")
+
+    @mcp.tool(meta=_APP_ONLY)
+    async def app_read_logs(
+        workspace_path: str,
+        service_id: str,
+        run_id: str = "current",
+        cursor: int | None = None,
+        tail_lines: int = 120,
+        mode: Literal["raw", "errors"] = "raw",
+    ) -> CallToolResult:
+        """Read a redacted log tail or the next page of a service log."""
+        logs = await read_service_logs(
+            workspace_path,
+            service_id,
+            run_id=run_id,
+            cursor=cursor,
+            tail_lines=tail_lines,
+            mode=mode,
+        )
+        return _panel_result(logs, f"Read {len(logs['lines'])} log lines.")
+
+    @mcp.tool(meta=_APP_ONLY)
+    async def app_open_in_zed(target_path: str, line: int | None = None) -> CallToolResult:
+        """Open a dashboard workspace or file in Zed."""
+        result = await open_in_zed(target_path, line)
+        return _panel_result(result, "Opened in Zed.")
+
+    @mcp.tool(meta=_APP_ONLY)
+    async def app_open_url(url: str) -> CallToolResult:
+        """Open an HTTP or HTTPS service endpoint in the default browser."""
+        invalid = "Expected an HTTP or HTTPS URL with a host and no whitespace or controls."
+        if any(char.isspace() or not char.isprintable() for char in url):
+            raise ToolError(invalid)
+        try:
+            parsed = urllib.parse.urlparse(url)
+            host = parsed.hostname
+            port = parsed.port
+        except ValueError as error:
+            raise ToolError(invalid) from error
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or not host or port == 0:
+            raise ToolError(invalid)
+        if not await _invoke(asyncio.to_thread(webbrowser.open, url, 2)):
+            raise ToolError("The default browser could not open the service URL.")
+        return _panel_result({"url": url, "opened": True}, "Opened in the default browser.")
 
     @mcp.tool()
     async def discover_workspaces(

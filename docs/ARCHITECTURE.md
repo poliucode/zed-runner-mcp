@@ -11,7 +11,7 @@ Agent (Antigravity / Codex / DSH / Claude Code / Zed)
 
 ## MCP adapter and daemon
 
-The [MCP adapter](../src/zed_runner_mcp/server.py) registers typed tools on `MCPServer` from `mcp>=2.0.0`. It accepts stdio or Streamable HTTP, validates workspace scope, enforces the adapter's lifecycle policy, and translates daemon failures to MCP tool errors. Each adapter uses the same typed [daemon client](../src/zed_runner_mcp/client.py) as the human CLI.
+The [MCP adapter](../src/zed_runner_mcp/server.py) registers typed tools and the `ui://zed-runner/panel.html` [MCP App](https://github.com/modelcontextprotocol/ext-apps) resource on `MCPServer` from `mcp>=2.0.0`. It accepts stdio or Streamable HTTP, validates workspace scope, enforces the adapter's lifecycle policy, and translates daemon failures to MCP tool errors. `open_runner_panel` exposes Antigravity `aux_pane` and `global` entrypoints, while app-only `app_*` tools use `visibility: ["app"]` to power panel snapshots, immediate lifecycle actions, incremental logs, Zed file links, and URL launching without adding model tool clutter. The single-file UI bundle (`src/zed_runner_mcp/assets/panel.html`, built from `ui/`) requires no Node.js runtime at install time. Each adapter uses the same typed [daemon client](../src/zed_runner_mcp/client.py) as the human CLI.
 
 The [daemon](../src/zed_runner_mcp/daemon.py) runs a Starlette app served by Uvicorn on `127.0.0.1`. By default it binds an ephemeral port. It atomically publishes `daemon.json` in the state directory with its endpoint and a random bearer token. Every daemon request, including health checks, requires the token. The client verifies the advertised daemon identity against the authenticated health response and bypasses environment HTTP proxies for IPC.
 

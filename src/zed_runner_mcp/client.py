@@ -21,6 +21,7 @@ from .models import (
     LogReadResult,
     LogSearchMatch,
     OperationRecord,
+    PanelSnapshot,
     RunMode,
     ServiceRuntimeState,
     ServiceSpec,
@@ -272,6 +273,27 @@ class DaemonClient:
             params={"include_zed": include_zed, "limit": limit},
         )
         return [ZedWorkspaceInfo.model_validate(item) for item in result]
+
+    async def get_panel_snapshot(
+        self,
+        *,
+        workspace_path: str | Path | None = None,
+        include_zed: bool = True,
+        limit: int = 30,
+        strict_allowlist: bool = False,
+    ) -> PanelSnapshot:
+        """Read the panel snapshot across active and discovered workspaces."""
+        result = await self._request(
+            "POST",
+            "/panel/snapshot",
+            payload={
+                "workspace_path": str(workspace_path) if workspace_path is not None else None,
+                "include_zed": include_zed,
+                "limit": limit,
+                "strict_allowlist": strict_allowlist,
+            },
+        )
+        return PanelSnapshot.model_validate(result)
 
     async def list_services(
         self,

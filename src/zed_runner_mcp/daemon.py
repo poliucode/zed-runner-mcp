@@ -26,8 +26,17 @@ from . import __version__
 from ._ipc import DaemonEndpoint, FileLock, remove_owned_endpoint, resolve_state_dir, write_endpoint
 from .config import build_zed_debug_attach_config, load_workspace_services, validate_workspace_path
 from .logs import LogHub, redact_secrets
-from .models import AuditEvent, DaemonStatus, RunMode, ServiceRuntimeState, ServiceSpec
-from .process_manager import ProcessSupervisor
+from .models import (
+    AuditEvent,
+    DaemonStatus,
+    PanelSnapshot,
+    PanelSummary,
+    PanelWorkspaceSnapshot,
+    RunMode,
+    ServiceRuntimeState,
+    ServiceSpec,
+)
+from .process_manager import ProcessSupervisor, enrich_state
 from .zed_bridge import discover_zed_workspaces, inspect_zed_config, open_in_zed, read_zed_logs
 
 _JSON = TypeAdapter(Any)
@@ -45,6 +54,13 @@ class _Workspace(_Input):
 
 class _Status(_Workspace):
     service_id: str | None = None
+
+
+class _PanelSnapshot(_Input):
+    workspace_path: str | None = None
+    include_zed: bool = True
+    limit: int = Field(default=30, ge=0, le=100)
+    strict_allowlist: bool = False
 
 
 class _Service(_Workspace):
@@ -158,6 +174,7 @@ class _Daemon:
                 Route("/workspaces", self.workspaces),
                 Route("/services/list", self.list_services, methods=["POST"]),
                 Route("/services/status", self.service_status, methods=["POST"]),
+                Route("/panel/snapshot", self.panel_snapshot, methods=["POST"]),
                 Route("/services/start", self.start_service, methods=["POST"]),
                 Route("/services/stop", self.stop_service, methods=["POST"]),
                 Route("/services/restart", self.restart_service, methods=["POST"]),
@@ -237,17 +254,18 @@ class _Daemon:
             self.in_flight -= 1
             self.last_request = loop.time()
 
-    async def health(self, request: Request) -> JSONResponse:
-        return _response(
-            DaemonStatus(
-                pid=self.endpoint.pid,
-                host=self.endpoint.host,
-                port=self.endpoint.port,
-                started_at=self.endpoint.started_at,
-                version=self.endpoint.version,
-                active_services=self.supervisor.active_service_count,
-            )
+    def daemon_status(self) -> DaemonStatus:
+        return DaemonStatus(
+            pid=self.endpoint.pid,
+            host=self.endpoint.host,
+            port=self.endpoint.port,
+            started_at=self.endpoint.started_at,
+            version=self.endpoint.version,
+            active_services=self.supervisor.active_service_count,
         )
+
+    async def health(self, request: Request) -> JSONResponse:
+        return _response(self.daemon_status())
 
     async def shutdown(self, request: Request) -> JSONResponse:
         self.server.should_exit = True
@@ -320,9 +338,9 @@ class _Daemon:
         _, services = await self.catalog(await _payload(request, _Workspace))
         return _response([_safe_spec(spec) for spec in services])
 
-    async def service_status(self, request: Request) -> JSONResponse:
-        options = await _payload(request, _Status)
-        workspace, services = await self.catalog(options)
+    def workspace_states(
+        self, workspace: Path, services: list[ServiceSpec]
+    ) -> dict[str, ServiceRuntimeState]:
         states = {state.spec.id: state for state in self.supervisor.get_states(workspace)}
         for spec in services:
             if spec.id in states:
@@ -331,11 +349,88 @@ class _Daemon:
                 states[spec.id] = ServiceRuntimeState(spec=spec)
         for state in states.values():
             state.spec = _safe_spec(state.spec)
+        return states
+
+    @staticmethod
+    async def enriched_states(states: list[ServiceRuntimeState]) -> list[ServiceRuntimeState]:
+        return await asyncio.to_thread(lambda: [enrich_state(state) for state in states])
+
+    async def service_status(self, request: Request) -> JSONResponse:
+        options = await _payload(request, _Status)
+        workspace, services = await self.catalog(options)
+        states = self.workspace_states(workspace, services)
         if options.service_id is not None:
             if options.service_id not in states:
                 raise HTTPException(404, f"Unknown service {options.service_id!r}")
-            return _response(states[options.service_id])
-        return _response(list(states.values()))
+            return _response(await asyncio.to_thread(enrich_state, states[options.service_id]))
+        return _response(await self.enriched_states(list(states.values())))
+
+    async def panel_snapshot(self, request: Request) -> JSONResponse:
+        options = await _payload(request, _PanelSnapshot)
+        active: dict[Path, Path] = {}
+        for path in sorted(self.supervisor.active_workspaces()):
+            with suppress(OSError, ValueError, RuntimeError):
+                resolved = path.resolve()
+                active[Path(os.path.normcase(resolved))] = resolved
+
+        candidates = {key: (path, "runner") for key, path in active.items()}
+        explicit = None
+        if options.workspace_path is not None:
+            path = validate_workspace_path(options.workspace_path)
+            explicit = Path(os.path.normcase(path))
+            candidates.setdefault(explicit, (path, "runner"))
+
+        if options.include_zed and options.limit:
+            zed = []
+            with suppress(OSError, ValueError, RuntimeError):
+                zed = await asyncio.to_thread(discover_zed_workspaces, options.limit)
+            for info in zed:
+                for raw_path in info.paths:
+                    path = Path(raw_path)
+                    if not path.is_absolute():
+                        continue
+                    with suppress(OSError, ValueError, RuntimeError):
+                        resolved = path.resolve()
+                        key = Path(os.path.normcase(resolved))
+                        if key not in active and not (info.has_tasks_json or info.has_runner_toml):
+                            continue
+                        if key not in candidates or candidates[key][1] == "runner":
+                            candidates[key] = (resolved, info.channel)
+
+        workspaces = []
+        for key, (path, channel) in candidates.items():
+            try:
+                has_tasks_json = (path / ".zed" / "tasks.json").is_file()
+                has_runner_toml = (path / ".zed" / "runner.toml").is_file()
+                configured = has_tasks_json or has_runner_toml
+                if key not in active and key != explicit and not configured:
+                    continue
+                services = await asyncio.to_thread(
+                    load_workspace_services, path, strict_allowlist=options.strict_allowlist
+                )
+            except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+                continue
+            workspace_states = self.workspace_states(path, services)
+            states = await self.enriched_states(list(workspace_states.values()))
+            workspaces.append(
+                PanelWorkspaceSnapshot(
+                    workspace_path=str(path),
+                    name=path.name or str(path),
+                    channel=channel,
+                    has_tasks_json=has_tasks_json,
+                    has_runner_toml=has_runner_toml,
+                    services=states,
+                )
+            )
+
+        return _response(
+            PanelSnapshot(
+                daemon=self.daemon_status(),
+                generated_at=datetime.now(UTC).isoformat(),
+                summary=PanelSummary.from_workspaces(workspaces),
+                workspaces=workspaces,
+            )
+        )
 
     async def start_service(self, request: Request) -> JSONResponse:
         return await self.start_or_restart(await _payload(request, _Start), restart=False)

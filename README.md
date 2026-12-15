@@ -59,7 +59,15 @@ zed-runner watch --workspace /path/to/workspace
 
 `init` detects Maven and Spring Boot (including Maven modules), Gradle, Node with a `dev` or `start` script (including Vite and Next.js), Python and FastAPI, and Go. It generates `.zed/tasks.json` and `.zed/runner.toml` when it finds services, plus `.zed/debug.json` when detected services have debugger attach settings. Review the generated commands and ports for your project. Existing files are skipped unless you pass `--force`. `--dry-run` prints the plan and generated contents without writing files. The command reminds you to ignore `.zed/logs/` when needed.
 
-Run `watch` in Zed's bottom terminal or any terminal. The dashboard shows service status, mode, PID, ports, caller, and the last error, plus a recent log tail. `--service ID` selects the log tail while the table still shows all services. By default the dashboard tails the first service with a current run, or the first service if none has one. It refreshes every second and requests the last 20 log lines. Use `--interval SEC` (positive and finite), `--tail N` (nonnegative), or `--once` for a single snapshot. Press Ctrl+C to exit.
+Run `watch` in Zed's bottom terminal or any terminal. The dashboard shows service status, mode, PID, ports, caller, and the last error, plus a recent log tail. `--service ID` selects the log tail while the table still shows all services. By default the dashboard tails the first service with a current run, or the first service if none has one. It uses the alternate screen buffer and sizes the default log tail to fit interactive terminal height (defaulting to 20 lines for `--once` or non-TTY output). Use `--interval SEC` (positive and finite), `--tail N` (nonnegative), or `--once` for a single snapshot. Press Ctrl+C to exit.
+
+### Interactive Antigravity panel (MCP App)
+
+`zed-runner-mcp` bundles a self-contained [SEP-1865 MCP App](https://github.com/modelcontextprotocol/ext-apps) dashboard served from `ui://zed-runner/panel.html` (`open_runner_panel`, registered for Antigravity's `aux_pane` right-side `+` tab menu and `global` sidebar):
+
+- Displays cross-workspace service counts (`Ready / Running`, `Starting`, `Failed`, `Stopped`), PIDs, uptimes, live listening port badges (`LIVE` / `DEBUG`), and clickable full service URLs (defaulting to `http://localhost:<port><base_path>`).
+- Supports immediate one-click `Start`, `Debug`, `Restart`, and `Stop` actions where permitted, plus a collapsible `Raw` / `Errors` log drawer with `Open in Zed` and capability-gated **Send Errors to Chat**.
+- Pre-built HTML lives in `src/zed_runner_mcp/assets/panel.html`, so Python installs require no Node.js runtime. To customize the frontend, build under `ui/` with `npm install && npm run build` (or point `ZED_RUNNER_APP_HTML` at a local file during iteration).
 
 ## Client setup
 
@@ -165,7 +173,7 @@ Use `[services.<id>]` to override a task with the same ID. Use `task_label` to s
 | Table | Keys and defaults |
 | --- | --- |
 | `[runner]` | `strict_allowlist` (default off), `env_file` (default inferred from workspace `.env` if it exists), `mirror_log_to_zed` (default `false`). |
-| `[services.<id>]` | `task_label`, `label` (task label or ID), `command`, `args` (default `[]`), `cwd` (workspace by default), `env` (string map), `env_file` (overrides the runner default), `allow_concurrent_runs` (default `false`), `ports` (default `[]`, checked for conflicts before launch), `graceful_timeout_sec` (default `5.0`), `depends_on` (service IDs, default `[]`), `before_start` (hooks, default `[]`), `allow_agent_control` (default `true` outside strict mode), `mirror_log_to_zed` (inherits runner default), `encoding` (default `"utf-8"`), `error_regex` (optional). |
+| `[services.<id>]` | `task_label`, `label` (task label or ID), `command`, `args` (default `[]`), `cwd` (workspace by default), `env` (string map), `env_file` (overrides the runner default), `allow_concurrent_runs` (default `false`), `ports` (default `[]`, checked for conflicts before launch), `base_path` (optional URL path prefix such as `"/api"`, auto-detected for Spring Boot `server.servlet.context-path` when omitted), `url_host` (default `"localhost"`), `urls` (explicit endpoint URLs, default `[]`), `graceful_timeout_sec` (default `5.0`), `depends_on` (service IDs, default `[]`), `before_start` (hooks, default `[]`), `allow_agent_control` (default `true` outside strict mode), `mirror_log_to_zed` (inherits runner default), `encoding` (default `"utf-8"`), `error_regex` (optional). |
 | `[services.<id>.ready_check]` | `http_url`, `http_status` (default `200`), `http_json_field` (dotted key path), `http_json_value` (expected value), `tcp_host` (default `"127.0.0.1"`), `tcp_port`, `log_regex`, `timeout_sec` (default `30.0`), `interval_sec` (default `0.5`). Every configured probe must pass. |
 | `[services.<id>.debug]` | `port` (checked for conflicts in debug mode), `extra_args` (appended in debug mode, default `[]`), `extra_env` (overrides in debug mode), `adapter_type` (explicit adapter or inferred from the executable), `request_name` (generated attach entry defaults to `"attach"`). Configure the executable to listen on the debugger port using its own flags or environment. |
 
@@ -208,6 +216,7 @@ Parameters without defaults are required. The service launch modes are `"run"` a
 | `inspect_zed_config` | — | Inspect Zed context and agent servers with credential fields masked. |
 | `open_in_zed` | `target_path`, `line=null` | Open a directory or file in Zed, optionally at a line. |
 | `daemon_health` | — | Read daemon health and active service count. Starts the daemon on demand. |
+| `open_runner_panel` | `workspace_path=null` | Open the interactive MCP App service panel (`ui://zed-runner/panel.html`, Antigravity `aux_pane` + `global`). App-only panel callbacks (`app_*`) have `visibility: ["app"]`. |
 
 Start and restart return `status`, `operation_id`, `run_id`, and `log_tail`. If `status="starting"`, poll `get_operation` until `succeeded`, `failed`, or `timeout`. For incremental log reads, pass the returned `next_cursor` as `cursor` with the same concrete `run_id`. Use `"current"` or `"previous"` as a run selector for the first read, or supply a retained run ID directly.
 

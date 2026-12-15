@@ -91,7 +91,7 @@ def _cli_parser() -> argparse.ArgumentParser:
     watch.add_argument("--workspace", type=Path, default=Path.cwd())
     watch.add_argument("--service", metavar="ID")
     watch.add_argument("--interval", type=float, default=1.0, metavar="SEC")
-    watch.add_argument("--tail", type=int, default=20, metavar="N")
+    watch.add_argument("--tail", type=int, default=None, metavar="N")
     watch.add_argument("--once", action="store_true")
 
     for command in ("status", "start", "stop", "restart", "logs", "open-log"):
@@ -312,17 +312,17 @@ async def _watch(client: DaemonClient, options: argparse.Namespace) -> int:
             ]
             if watched is None:
                 header_lines.extend(["", "No services configured."])
-                log_budget = 0
             else:
                 header_lines.extend(["", f"Recent logs for {watched.spec.id}"])
-                log_budget = options.tail
 
             cols, term_rows = (
                 shutil.get_terminal_size(fallback=(120, 30)) if interactive else (0, 0)
             )
-            if interactive and watched is not None:
-                available = max(0, term_rows - len(header_lines))
-                log_budget = min(options.tail, available)
+            log_budget = options.tail
+            if log_budget is None:
+                log_budget = max(5, term_rows - len(header_lines) - 2) if interactive else 20
+            elif interactive:
+                log_budget = min(log_budget, max(0, term_rows - len(header_lines)))
 
             log_lines: list[str] = []
             if watched is not None and (log_budget > 0 or not interactive):
@@ -421,7 +421,7 @@ def main_cli(argv: list[str] | None = None) -> int:
     if options.command == "watch":
         if not math.isfinite(options.interval) or options.interval <= 0:
             parser.error("--interval must be a positive finite number")
-        if options.tail < 0:
+        if options.tail is not None and options.tail < 0:
             parser.error("--tail must be nonnegative")
     if options.command == "snippet":
         _snippet(options.client, local=options.local, executable=options.executable)

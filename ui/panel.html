@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Zed Runner</title>
+  </head>
+  <body>
+    <main class="panel">
+      <header class="panel-header">
+        <div class="heading">
+          <h1>Zed Runner</h1>
+          <span id="daemon-status" class="badge" role="status">Connecting</span>
+        </div>
+        <button type="button" id="refresh" disabled>Refresh</button>
+      </header>
+
+      <div class="filters">
+        <label>
+          <span>Workspace</span>
+          <select id="workspace"><option value="">All workspaces</option></select>
+        </label>
+        <label>
+          <span>Search</span>
+          <input id="search" type="search" placeholder="Find a service">
+        </label>
+      </div>
+
+      <div class="metrics" role="group" aria-label="Filter services by status">
+        <button type="button" class="metric" data-filter="running" aria-pressed="false">
+          <strong>—</strong><span>Ready / Running</span>
+        </button>
+        <button type="button" class="metric" data-filter="starting" aria-pressed="false">
+          <strong>—</strong><span>Starting</span>
+        </button>
+        <button type="button" class="metric" data-filter="failed" aria-pressed="false">
+          <strong>—</strong><span>Failed</span>
+        </button>
+        <button type="button" class="metric" data-filter="stopped" aria-pressed="false">
+          <strong>—</strong><span>Stopped</span>
+        </button>
+        <span id="port-count" class="badge port-count">— listening ports</span>
+      </div>
+
+      <div id="workspaces" class="workspaces">
+        <p class="empty">Waiting for service status…</p>
+      </div>
+
+      <section id="logs" class="logs" aria-labelledby="log-title" hidden>
+        <div class="drawer-header">
+          <h2 id="log-title" tabindex="-1"></h2>
+          <button type="button" id="close-logs" class="close" aria-label="Close logs">×</button>
+        </div>
+        <div class="drawer-controls">
+          <div class="log-modes" role="group" aria-label="Log mode">
+            <button type="button" id="raw-logs" aria-pressed="true">Raw</button>
+            <button type="button" id="error-logs" aria-pressed="false">Errors</button>
+          </div>
+          <input id="log-filter" type="search" aria-label="Filter logs" placeholder="Filter logs">
+          <button type="button" id="open-log">Open in Zed</button>
+          <button type="button" id="chat-errors" hidden>Send Errors to Chat</button>
+        </div>
+        <pre id="log-output" tabindex="0" aria-label="Service log output"></pre>
+      </section>
+      <div id="toast" class="toast" role="status" hidden></div>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

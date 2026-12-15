@@ -199,6 +199,29 @@ def test_cli_watch_refreshes_on_a_tty_and_exits_on_interrupt(
     assert [call.args for call in sleep.await_args_list] == [(0.25,), (0.25,), (0.25,)]
 
 
+@pytest.mark.parametrize(
+    ("tty", "once", "budgets"),
+    [(True, False, [24, 5]), (True, True, [20]), (False, False, [20, 20])],
+)
+def test_cli_watch_automatically_sizes_tail(
+    monkeypatch: pytest.MonkeyPatch, tty: bool, once: bool, budgets: list[int]
+) -> None:
+    from zed_runner_mcp.models import ServiceRuntimeState, ServiceSpec
+
+    state = ServiceRuntimeState(spec=ServiceSpec(id="api", label="API", command="python"))
+    read_logs = AsyncMock(return_value=SimpleNamespace(lines=["a log line"]))
+    monkeypatch.setattr(cli.DaemonClient, "get_service_status", AsyncMock(return_value=[state]))
+    monkeypatch.setattr(cli.DaemonClient, "read_service_logs", read_logs)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: tty)
+    size = Mock(side_effect=[os.terminal_size((120, 30)), os.terminal_size((120, 8))])
+    monkeypatch.setattr(cli, "shutil", SimpleNamespace(get_terminal_size=size))
+    monkeypatch.setattr(cli.asyncio, "sleep", AsyncMock(side_effect=[None, KeyboardInterrupt]))
+
+    assert main_cli(["watch", *(["--once"] if once else [])]) == 0
+    assert [call.kwargs["tail_lines"] for call in read_logs.await_args_list] == budgets
+    assert size.call_count == (len(budgets) if tty and not once else 0)
+
+
 async def test_doctor_does_not_start_daemon(runner: Any) -> None:
     output = await _cli("doctor")
     for label in (

@@ -151,14 +151,52 @@ async def test_cli_watch_once_for_live_and_stopped_service(runner: Any) -> None:
 def test_cli_watch_refreshes_on_a_tty_and_exits_on_interrupt(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
-    monkeypatch.setattr(cli.DaemonClient, "get_service_status", AsyncMock(return_value=[]))
+    from zed_runner_mcp.models import LogReadResult, ServiceRuntimeState, ServiceSpec, ServiceStatus
+
+    spec = ServiceSpec(id="api", label="API", command="python")
+    state = ServiceRuntimeState(spec=spec, status=ServiceStatus.READY)
+    log_v1 = LogReadResult(
+        run_id="r1",
+        log_path="r1.log",
+        lines=["line 1", "中文日志超出屏幕宽度的测试行" * 4],
+        text="",
+        next_cursor=1,
+        total_lines=2,
+        truncated=False,
+        mode="raw",
+    )
+    log_v2 = LogReadResult(
+        run_id="r1",
+        log_path="r1.log",
+        lines=["line 1", "line 2", "line 3", "line 4", "line 5"],
+        text="",
+        next_cursor=2,
+        total_lines=5,
+        truncated=False,
+        mode="raw",
+    )
+    monkeypatch.setattr(cli.DaemonClient, "get_service_status", AsyncMock(return_value=[state]))
+    monkeypatch.setattr(
+        cli.DaemonClient,
+        "read_service_logs",
+        AsyncMock(side_effect=[log_v1, log_v1, log_v2]),
+    )
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-    sleep = AsyncMock(side_effect=[None, KeyboardInterrupt])
+    monkeypatch.setattr(cli.shutil, "get_terminal_size", lambda **_kw: os.terminal_size((40, 7)))
+    sleep = AsyncMock(side_effect=[None, None, KeyboardInterrupt])
     monkeypatch.setattr(cli.asyncio, "sleep", sleep)
 
-    assert main_cli(["watch", "--interval", "0.25"]) == 0
-    assert capsys.readouterr().out.count("\x1b[2J\x1b[H") == 2
-    assert [call.args for call in sleep.await_args_list] == [(0.25,), (0.25,)]
+    assert main_cli(["watch", "--interval", "0.25", "--tail", "100"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("\x1b[?1049h\x1b[?25l")
+    assert out.endswith("\x1b[?25h\x1b[?1049l")
+    # 3 ticks, but tick 2 was identical to tick 1, so only 2 frames were drawn.
+    assert out.count("\x1b[H") == 2
+    assert "..." in out
+    # Terminal height is 7 rows; header takes 4 rows, so at most 3 log rows were drawn.
+    last_frame = out.split("\x1b[H")[-1]
+    assert last_frame.count("\n") <= 6
+    assert [call.args for call in sleep.await_args_list] == [(0.25,), (0.25,), (0.25,)]
 
 
 async def test_doctor_does_not_start_daemon(runner: Any) -> None:

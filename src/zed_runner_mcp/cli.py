@@ -2,12 +2,14 @@
 
 import argparse
 import asyncio
+import ctypes
 import json
 import math
 import os
 import re
 import shutil
 import sys
+import unicodedata
 from pathlib import Path
 from textwrap import shorten
 from typing import Any
@@ -234,46 +236,131 @@ def _status_row(state: ServiceRuntimeState) -> tuple[str, ...]:
     )
 
 
-async def _watch(client: DaemonClient, options: argparse.Namespace) -> int:
-    while True:
-        states = await client.get_service_status(options.workspace)
-        assert isinstance(states, list)
-        if options.service is not None:
-            watched = next((state for state in states if state.spec.id == options.service), None)
-            if watched is None:
-                raise ValueError(f"Unknown service {options.service!r}")
-        else:
-            first = states[0] if states else None
-            watched = next((state for state in states if state.current_run), first)
+def _enable_windows_vt() -> None:
+    """Enable ANSI/VT escape processing on Windows consoles when available."""
+    if os.name != "nt":
+        return
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        if not handle or handle == -1:
+            return
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+    except OSError:
+        pass
 
-        rows = [
-            ("SERVICE", "STATUS", "MODE", "PID", "PORTS", "CALLER", "ERROR"),
-            *(_status_row(state) for state in states),
-        ]
-        widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
-        lines = [
-            "  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
-            for row in rows
-        ]
-        if watched is None:
-            lines.extend(["", "No services configured."])
-        else:
-            lines.extend(["", f"Recent logs for {watched.spec.id}"])
-            try:
-                logs = await client.read_service_logs(
-                    options.workspace, watched.spec.id, tail_lines=options.tail
+
+def _char_width(char: str) -> int:
+    if unicodedata.combining(char):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
+
+
+def _clip_line(text: str, max_cols: int) -> str:
+    """Clip a single line to at most ``max_cols`` terminal display columns."""
+    clean = text.replace("\t", "    ").replace("\r", "")
+    if max_cols <= 0:
+        return ""
+    total = sum(_char_width(ch) for ch in clean)
+    if total <= max_cols:
+        return clean
+    target = max_cols - 3 if max_cols >= 4 else max_cols
+    width = 0
+    out: list[str] = []
+    for ch in clean:
+        w = _char_width(ch)
+        if width + w > target:
+            break
+        out.append(ch)
+        width += w
+    return "".join(out) + ("..." if max_cols >= 4 else "")
+
+
+async def _watch(client: DaemonClient, options: argparse.Namespace) -> int:
+    interactive = not options.once and sys.stdout.isatty()
+    previous: tuple[int, int, tuple[str, ...]] | None = None
+    if interactive:
+        _enable_windows_vt()
+        sys.stdout.write("\x1b[?1049h\x1b[?25l")
+        sys.stdout.flush()
+    try:
+        while True:
+            states = await client.get_service_status(options.workspace)
+            assert isinstance(states, list)
+            if options.service is not None:
+                watched = next(
+                    (state for state in states if state.spec.id == options.service), None
                 )
-            except DaemonError as error:
-                if error.status_code != 404:
-                    raise
-                lines.append("No logs yet.")
+                if watched is None:
+                    raise ValueError(f"Unknown service {options.service!r}")
             else:
-                lines.extend(logs.lines or ["No recent logs."])
-        clear = "\x1b[2J\x1b[H" if not options.once and sys.stdout.isatty() else ""
-        print(clear + "\n".join(lines), flush=True)
-        if options.once:
-            return 0
-        await asyncio.sleep(options.interval)
+                first = states[0] if states else None
+                watched = next((state for state in states if state.current_run), first)
+
+            rows_data = [
+                ("SERVICE", "STATUS", "MODE", "PID", "PORTS", "CALLER", "ERROR"),
+                *(_status_row(state) for state in states),
+            ]
+            widths = [max(map(len, column)) for column in zip(*rows_data, strict=True)]
+            header_lines = [
+                "  ".join(
+                    cell.ljust(width) for cell, width in zip(row, widths, strict=True)
+                ).rstrip()
+                for row in rows_data
+            ]
+            if watched is None:
+                header_lines.extend(["", "No services configured."])
+                log_budget = 0
+            else:
+                header_lines.extend(["", f"Recent logs for {watched.spec.id}"])
+                log_budget = options.tail
+
+            cols, term_rows = (
+                shutil.get_terminal_size(fallback=(120, 30)) if interactive else (0, 0)
+            )
+            if interactive and watched is not None:
+                available = max(0, term_rows - len(header_lines))
+                log_budget = min(options.tail, available)
+
+            log_lines: list[str] = []
+            if watched is not None and (log_budget > 0 or not interactive):
+                try:
+                    logs = await client.read_service_logs(
+                        options.workspace, watched.spec.id, tail_lines=log_budget
+                    )
+                except DaemonError as error:
+                    if error.status_code != 404:
+                        raise
+                    log_lines = ["No logs yet."]
+                else:
+                    log_lines = logs.lines or ["No recent logs."]
+
+            lines = [*header_lines, *log_lines]
+            if interactive:
+                max_cols = max(1, cols - 1)
+                rendered = tuple(_clip_line(line, max_cols) for line in lines[:term_rows])
+                state_key = (cols, term_rows, rendered)
+                if state_key != previous:
+                    body = "\n".join(f"{line}\x1b[K" for line in rendered)
+                    sys.stdout.write(f"\x1b[H{body}\x1b[J")
+                    sys.stdout.flush()
+                    previous = state_key
+            else:
+                rendered = tuple(lines)
+                state_key = (0, 0, rendered)
+                if options.once or state_key != previous:
+                    print("\n".join(rendered), flush=True)
+                    previous = state_key
+
+            if options.once:
+                return 0
+            await asyncio.sleep(options.interval)
+    finally:
+        if interactive:
+            sys.stdout.write("\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
 
 
 async def _run_cli(options: argparse.Namespace, state_dir: Path) -> int:

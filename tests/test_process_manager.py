@@ -372,6 +372,7 @@ async def test_allow_concurrent_runs_and_stop_during_start(
     assert json.loads((supervisor.state_dir / "state.json").read_text()) == []
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows CTRL_BREAK_EVENT")
 def test_signal_windows_falls_back_on_system_error() -> None:
     from zed_runner_mcp._process_tree import ProcessTree
 

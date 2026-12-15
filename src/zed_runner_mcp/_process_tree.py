@@ -154,7 +154,7 @@ class ProcessTree:
             if was_alive and self.job is None and self.identity is not None:
                 with suppress(psutil.Error):
                     descendants = self.identity.children(recursive=True)
-            if was_alive:
+            if was_alive and timeout > 0:
                 self._signal_windows()
         else:
             group = self.child is not None
@@ -183,10 +183,10 @@ class ProcessTree:
                     if child not in descendants:
                         descendants.append(child)
         for child in reversed(descendants):
-            with suppress(psutil.Error):
+            with suppress(psutil.Error, SystemError):
                 child.kill()
         if self.alive and self.identity is not None:
-            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            with suppress(psutil.NoSuchProcess, psutil.AccessDenied, SystemError):
                 self.identity.kill()
         if _WINDOWS and (self.alive or any(child.is_running() for child in descendants)):
             await self._taskkill(descendants)
@@ -213,10 +213,10 @@ class ProcessTree:
             try:
                 self.child.send_signal(signal.CTRL_BREAK_EVENT)
                 return
-            except OSError:
+            except (OSError, SystemError):
                 pass
         if self.identity is not None:
-            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            with suppress(psutil.NoSuchProcess, psutil.AccessDenied, SystemError):
                 self.identity.terminate()
 
     async def _taskkill(self, descendants: list[psutil.Process]) -> None:

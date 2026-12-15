@@ -370,3 +370,21 @@ async def test_allow_concurrent_runs_and_stop_during_start(
     assert (await supervisor.stop(tmp_path, service))["status"] == ServiceStatus.STOPPED
     assert supervisor.get_state(tmp_path, service.id).current_run is None
     assert json.loads((supervisor.state_dir / "state.json").read_text()) == []
+
+
+def test_signal_windows_falls_back_on_system_error() -> None:
+    from zed_runner_mcp._process_tree import ProcessTree
+
+    called = {"terminate": 0}
+
+    class FakeChild:
+        def send_signal(self, _sig: int) -> None:
+            raise SystemError("<built-in function kill> returned a result with an exception set")
+
+    class FakeIdentity:
+        def terminate(self) -> None:
+            called["terminate"] += 1
+
+    tree = ProcessTree(identity=FakeIdentity(), child=FakeChild())  # type: ignore[arg-type]
+    tree._signal_windows()
+    assert called["terminate"] == 1

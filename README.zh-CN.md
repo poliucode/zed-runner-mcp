@@ -1,5 +1,9 @@
 # zed-runner-mcp
 
+[![CI](https://github.com/poliucode/zed-runner-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/poliucode/zed-runner-mcp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Python >=3.11](https://img.shields.io/badge/python-%3E%3D3.11-blue)](https://www.python.org/)
+
 [English](README.md) · [架构说明](docs/ARCHITECTURE.md) · [代理技能](skills/zed-runner/SKILL.md) · [配置示例](examples/)
 
 **zed-runner-mcp** 让本地代理运行和诊断 Zed 工作区中定义的开发服务。Antigravity、Codex、DSH、Claude Code 和 Zed 使用相同的运行器状态目录时，可以共享守护进程、服务状态和日志。
@@ -35,7 +39,7 @@ uv run zed-runner doctor
 uv run zed-runner snippet --client codex --local
 ```
 
-把生成的可执行文件绝对路径填入客户端，也可用 `snippet --executable PATH` 指定路径。Windows 上的文件是 `.venv/Scripts/zed-runner-mcp.exe`，macOS 和 Linux 上是 `.venv/bin/zed-runner-mcp`。如果希望独立安装，可以在包发布后使用 `pipx install zed-runner-mcp`，或在源码检出目录中使用 `pipx install .`，然后运行 `zed-runner doctor` 和 `zed-runner snippet --client codex --local`。
+把生成的命令和参数填入客户端。也可用 `snippet --executable PATH` 为指定的可执行文件生成配置。如果希望独立安装，可以在包发布后使用 `pipx install zed-runner-mcp`，或在源码检出目录中使用 `pipx install .`，然后运行 `zed-runner doctor` 和 `zed-runner snippet --client codex --local`。
 
 选择包含 `.zed/tasks.json` 或 `.zed/runner.toml` 的工作区。例如，标签为 `My Service` 的任务默认对应服务 ID `my-service`。如果 `zed-runner` 已在 PATH 中，可直接运行以下命令。从源码运行时，在运行器源码检出目录中给命令加上 `uv run` 前缀。
 
@@ -45,11 +49,23 @@ zed-runner start --workspace /path/to/workspace my-service
 zed-runner logs --workspace /path/to/workspace my-service --errors
 ```
 
-> **Windows stdio 启动器。** 如果 MCP 启动器用 Windows Job Object 管理子进程，而你希望守护进程和托管服务在单个聊天断开后继续运行，请先在该 Job Object 之外的终端运行 `zed-runner daemon start`。从源码运行时，用 `uv run zed-runner daemon start`。终端和 MCP 启动器应使用相同的状态目录。
+### v0.2 工作区初始化与监控
+
+```sh
+zed-runner init --workspace /path/to/workspace --dry-run
+zed-runner init --workspace /path/to/workspace
+zed-runner watch --workspace /path/to/workspace
+```
+
+`init` 会识别 Maven 和 Spring Boot（包括 Maven 模块）、Gradle、提供 `dev` 或 `start` 脚本的 Node 项目（包括 Vite 和 Next.js）、Python 和 FastAPI，以及 Go。检测到服务时会生成 `.zed/tasks.json` 和 `.zed/runner.toml`，有调试器附加设置时还会生成 `.zed/debug.json`。请检查生成的命令和端口是否适合项目。已有文件默认跳过，`--force` 可覆盖。`--dry-run` 仅输出计划和生成内容。未忽略 `.zed/logs/` 时，命令会给出提醒。
+
+可在 Zed 底部终端或任意终端运行 `watch`。面板显示服务状态、运行模式、PID、端口、调用方和最近的错误，并展示一个服务的近期日志。`--service ID` 选择要查看日志的服务，状态表仍显示全部服务。默认选择第一个有当前运行记录的服务，若都没有则选择第一个服务。默认每秒刷新并请求末尾 20 行日志。可用 `--interval SEC` 指定大于 0 的有限刷新间隔，用 `--tail N` 指定非负日志行数，或用 `--once` 查看一次快照。按 Ctrl+C 退出。
 
 ## 客户端配置
 
-将下面的服务条目合并到现有配置中。示例通过 `uvx` 启动 stdio 服务端。使用本地安装时，将 `command` 换成可执行文件的绝对路径，将 `args` 设为空数组，再按需追加运行器参数。`snippet --client` 的可选值为 `antigravity`、`codex`、`claude`、`zed` 和 `generic`。
+将下面的服务条目合并到现有配置中。示例通过 `uvx` 启动 stdio 服务端。使用本地安装时，复制 `zed-runner snippet --local` 为客户端生成的命令和参数，再按需追加 MCP 服务端参数。`snippet --client` 的可选值为 `antigravity`、`codex`、`claude`、`zed` 和 `generic`。
+
+在 Windows 上，如果当前 Python 可执行文件旁有 `pythonw.exe`，`snippet --local` 会生成 `pythonw.exe -m zed_runner_mcp` 的无窗口启动配置，否则会回退到已安装的 `zed-runner-mcp.exe` 启动器。守护进程使用 `CREATE_NO_WINDOW` 启动，并尝试添加 `CREATE_BREAKAWAY_FROM_JOB`。如果启动失败，会去掉后一个标志重试。如果启动器的 Job Object 仍将守护进程绑定到聊天会话，可提前在独立终端运行 `zed-runner daemon start`，并使用相同的状态目录。
 
 ### Antigravity
 
@@ -140,7 +156,7 @@ zed-runner-mcp --transport streamable-http --host 127.0.0.1 --port 8765
 
 ### .zed/tasks.json
 
-支持注释和尾随逗号。通常写成任务对象数组，也支持单个任务对象、`{"tasks": [...]}` 包装对象或以任务标签为键的对象。每个任务都需要非空的 `label` 和 `command`。运行器还会读取 `args`（参数数组）、`cwd`、`env` 和 `allow_concurrent_runs` 等字段。运行器根据任务标签生成小写 ASCII 服务 ID，用连字符分隔，遇到重复时加数字后缀。
+支持注释和尾随逗号。通常写成任务对象数组，也支持单个任务对象、`{"tasks": [...]}` 包装对象或以任务标签为键的对象。每个任务都需要非空的标签，应用 TOML 覆盖后得到的服务需要非空的 `command`。运行器还会读取 `args`（参数数组）、`cwd`、`env` 和 `allow_concurrent_runs` 等字段。运行器根据任务标签生成小写 ASCII 服务 ID，用连字符分隔，遇到重复时加数字后缀。
 
 ### .zed/runner.toml
 
@@ -149,13 +165,15 @@ zed-runner-mcp --transport streamable-http --host 127.0.0.1 --port 8765
 | 配置表 | 字段与默认值 |
 | --- | --- |
 | `[runner]` | `strict_allowlist`（默认关闭）、`env_file`（默认尝试使用工作区中已有的 `.env`）、`mirror_log_to_zed`（默认 `false`）。 |
-| `[services.<id>]` | `task_label`、`label`（默认使用任务标签或 ID）、`command`、`args`（默认 `[]`）、`cwd`（默认为工作区目录）、`env`（字符串映射）、`env_file`（覆盖运行器默认值）、`allow_concurrent_runs`（默认 `false`）、`ports`（默认 `[]`，启动前检查冲突）、`graceful_timeout_sec`（默认 `5.0`）、`depends_on`（服务 ID 列表，默认 `[]`）、`before_start`（启动前钩子，默认 `[]`）、`allow_agent_control`（非严格模式下默认 `true`）、`mirror_log_to_zed`（继承运行器默认值）。 |
+| `[services.<id>]` | `task_label`、`label`（默认使用任务标签或 ID）、`command`、`args`（默认 `[]`）、`cwd`（默认为工作区目录）、`env`（字符串映射）、`env_file`（覆盖运行器默认值）、`allow_concurrent_runs`（默认 `false`）、`ports`（默认 `[]`，启动前检查冲突）、`graceful_timeout_sec`（默认 `5.0`）、`depends_on`（服务 ID 列表，默认 `[]`）、`before_start`（启动前钩子，默认 `[]`）、`allow_agent_control`（非严格模式下默认 `true`）、`mirror_log_to_zed`（继承运行器默认值）、`encoding`（默认 `"utf-8"`）、`error_regex`（可选）。 |
 | `[services.<id>.ready_check]` | `http_url`、`http_status`（默认 `200`）、`http_json_field`（点号分隔的键路径）、`http_json_value`（预期值）、`tcp_host`（默认 `"127.0.0.1"`）、`tcp_port`、`log_regex`、`timeout_sec`（默认 `30.0`）、`interval_sec`（默认 `0.5`）。配置的探针都通过后，服务才进入就绪状态。 |
 | `[services.<id>.debug]` | `port`（调试模式下检查端口冲突）、`extra_args`（调试启动时追加，默认 `[]`）、`extra_env`（调试启动时覆盖环境变量）、`adapter_type`（可显式指定，也可由可执行文件推断）、`request_name`（生成的附加配置默认使用 `"attach"`）。应用需通过自身的参数或环境变量开启调试端口。 |
 
 服务 ID 可使用英文字母、数字、下划线和连字符。服务命令使用可执行文件和独立的参数数组。`before_start` 支持 shell 命令字符串、argv 数组或含 `command` 和可选 `args` 的表。也可直接提供一个字符串或一个表作为钩子。
 
-**环境变量优先级。** 在守护进程继承的环境变量上，依次应用所选 env 文件、合并后的任务和服务 `env`，以及调试模式下的 `debug.extra_env`。env 文件按服务级 `env_file`、`[runner].env_file`、工作区中已有的 `.env` 的顺序选取。相对路径以工作区为基准。支持 `${VAR}`、`${VAR:-fallback}` 和 `$ZED_WORKTREE_ROOT`（也可写作 `${ZED_WORKTREE_ROOT}`）替换。守护进程在启动时继承环境。托管服务或 Zed 桥接需要的环境变量，应在守护进程启动前设置。
+用 `encoding` 指定服务输出的文本编码，例如 `"utf-8"` 或 `"gbk"`。`"auto"` 优先尝试 UTF-8，失败时在 Windows 上使用 GBK，在其他平台使用区域设置首选的编码。日志以 UTF-8 保存。默认错误过滤器匹配 `ERROR`、`Traceback` 和异常名称等标记。可为服务设置 `error_regex`，在使用 `mode="errors"` 或 `zed-runner logs --errors` 时替换默认过滤器。
+
+**环境变量优先级。** `ServiceSpec.env` 仅包含所选 env 文件、`tasks.json` 中的任务 `env` 和 `runner.toml` 中的服务 `env` 显式配置的变量，优先级依次升高。子进程启动时仍会继承守护进程的环境，并用这些配置值覆盖。调试模式下 `debug.extra_env` 的优先级最高。env 文件按服务级 `env_file`、`[runner].env_file`、工作区中已有的 `.env` 的顺序选取。相对路径以工作区为基准。变量替换可使用继承的环境值，支持 `${VAR}`、`${VAR:-fallback}` 和 `$ZED_WORKTREE_ROOT`（也可写作 `${ZED_WORKTREE_ROOT}`）。守护进程在启动时继承环境。托管服务或 Zed 桥接需要的环境变量，应在守护进程启动前设置。
 
 ### 安全与守护进程设置
 
@@ -199,6 +217,8 @@ zed-runner-mcp --transport streamable-http --host 127.0.0.1 --port 8765
 zed-runner [--state-dir DIR] daemon {start,stop,status}
 zed-runner [--state-dir DIR] doctor [--strict]
 zed-runner snippet [--client {antigravity,codex,claude,zed,generic}] [--local | --executable PATH]
+zed-runner init [--workspace PATH] [--force] [--dry-run]
+zed-runner [--state-dir DIR] watch [--workspace PATH] [--service ID] [--interval SEC] [--tail N] [--once]
 zed-runner [--state-dir DIR] status [--workspace DIR] [SERVICE_ID]
 zed-runner [--state-dir DIR] start [--workspace DIR] SERVICE_ID [--mode {run,debug}] [--wait SEC]
 zed-runner [--state-dir DIR] stop [--workspace DIR] SERVICE_ID [--force]
@@ -211,7 +231,7 @@ zed-runner --version
 - `--workspace` 默认为当前目录。`status` 省略服务 ID 时显示全部服务。`start` 默认以普通模式运行。`restart` 会沿用当前或上次运行的模式（如有）。`--wait` 默认 20 秒。
 - `logs` 默认读取 `current` 的末尾 100 行。`--run` 还接受 `previous` 或具体运行 ID。`open-log` 在 Zed 中打开当前运行的日志。
 - `daemon start` 启动或复用共享守护进程。`daemon stop` 关闭守护进程并停止托管服务。`doctor` 检查状态目录、可选的 Zed 路径以及已有守护进程的状态。`doctor --strict` 还要求本机具备 Zed 设置、工作区数据库、日志和 CLI。
-- `snippet` 默认生成 `generic` 格式。`--local` 查找已安装的可执行文件，`--executable` 使用指定路径。
+- `snippet` 默认生成 `generic` 格式。`--local` 生成本地安装的启动命令和参数。`--executable` 解析指定路径并生成空参数列表。
 
 ```text
 zed-runner-mcp [--transport {stdio,streamable-http}] [--host HOST] [--port PORT]

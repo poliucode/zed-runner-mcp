@@ -1,5 +1,6 @@
 import asyncio
 import json
+import locale
 import os
 import socket
 import sys
@@ -72,8 +73,15 @@ async def test_real_readiness_probes(
         check.log_regex = r"boot\s+complete"
     script = f"""
         import http.server
+        import socketserver
         import sys
         import time
+
+        class Server(http.server.HTTPServer):
+            def server_bind(self):
+                socketserver.TCPServer.server_bind(self)
+                self.server_name = "127.0.0.1"
+                self.server_port = self.server_address[1]
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -83,7 +91,7 @@ async def test_real_readiness_probes(
 
         print("initializing", file=sys.stderr)
         time.sleep(0.25)
-        server = http.server.HTTPServer(("127.0.0.1", {port}), Handler)
+        server = Server(("127.0.0.1", {port}), Handler)
         print("boot complete")
         server.serve_forever()
     """
@@ -245,10 +253,21 @@ async def test_recovery_validates_create_time(
     await _until(lambda: _gone(identity))
 
 
+@pytest.mark.parametrize("lookup", ["system", "process", "bind"])
 async def test_port_conflict_reports_owner_without_killing_process(
     tmp_path: Path,
     supervisor: ProcessSupervisor,
+    monkeypatch: pytest.MonkeyPatch,
+    lookup: str,
 ) -> None:
+    def deny_connections(*args, **kwargs):
+        raise psutil.AccessDenied
+
+    if lookup in {"process", "bind"}:
+        monkeypatch.setattr(psutil, "net_connections", deny_connections)
+    if lookup == "bind":
+        monkeypatch.setattr(psutil.Process, "net_connections", deny_connections)
+
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -258,10 +277,56 @@ async def test_port_conflict_reports_owner_without_killing_process(
         state = supervisor.get_state(tmp_path, service.id)
         assert result["status"] == ServiceStatus.FAILED
         (conflict,) = state.port_conflicts
-        assert conflict["port"] == port and conflict["pid"] == os.getpid()
-        assert conflict["name"] == psutil.Process().name()
+        assert conflict["port"] == port and conflict["host"] == "127.0.0.1"
+        if lookup == "bind":
+            assert conflict["pid"] is None and conflict["name"] is None
+        else:
+            assert conflict["pid"] == os.getpid()
+            assert conflict["name"] == psutil.Process().name()
         assert state.last_run.pid is None
         assert listener.getsockname()[1] == port
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows batch executable lookup")
+async def test_windows_service_can_start_a_batch_shim_from_path(
+    tmp_path: Path,
+    supervisor: ProcessSupervisor,
+) -> None:
+    (tmp_path / "zed-runner-test-shim.cmd").write_text(
+        '@echo off\n"%RUNNER_TEST_PYTHON%" -u -c "import time; print(\'READY\'); time.sleep(60)"\n',
+        encoding="ascii",
+    )
+    service = ServiceSpec(
+        id="batch",
+        label="Batch",
+        command="zed-runner-test-shim",
+        env={
+            "PATH": os.pathsep.join([str(tmp_path), os.environ["PATH"]]),
+            "RUNNER_TEST_PYTHON": sys.executable,
+        },
+        ready_check=ReadyCheckSpec(log_regex=r"^READY"),
+    )
+    result = await supervisor.start(tmp_path, service, wait_timeout_sec=8)
+    assert result["status"] == ServiceStatus.READY, result
+    assert (await supervisor.stop(tmp_path, service, force=True))["status"] == ServiceStatus.STOPPED
+
+
+async def test_auto_encoding_decodes_gbk_output(
+    tmp_path: Path,
+    supervisor: ProcessSupervisor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Exercise the locale fallback on POSIX runners as well as Windows's GBK fallback.
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda _do_setlocale: "gbk")
+    line = "\u4e2d\u6587\u65e5\u5fd7"
+    output = (line + "\n").encode("gbk")
+    script = f"import sys, time; sys.stdout.buffer.write({output!r}); time.sleep(60)"
+    service = _service(
+        "encoded", script, encoding="auto", ready_check=ReadyCheckSpec(log_regex=line)
+    )
+    result = await supervisor.start(tmp_path, service, wait_timeout_sec=8)
+    assert result["status"] == ServiceStatus.READY, result
+    assert result["log_tail"] == line
 
 
 async def test_debug_environment_and_readiness_timeout(

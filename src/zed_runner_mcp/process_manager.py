@@ -3,6 +3,7 @@
 import asyncio
 import errno
 import json
+import locale
 import os
 import re
 import socket
@@ -17,6 +18,7 @@ import httpx
 import psutil
 from pydantic import ValidationError
 
+from ._ipc import atomic_replace
 from ._process_tree import ProcessTree, matching_process, spawn_tree
 from .config import load_workspace_services, validate_workspace_path
 from .logs import LogHub, redact_secrets, strip_ansi
@@ -60,6 +62,18 @@ class _Run:
     force_stop: bool = False
 
 
+def _decode_output(chunk: bytes, encoding: str) -> str:
+    if encoding.lower() != "auto":
+        return chunk.decode(encoding, errors="replace")
+    try:
+        return chunk.decode("utf-8")
+    except UnicodeDecodeError:
+        fallback = "gbk" if os.name == "nt" else locale.getpreferredencoding(False)
+        with suppress(LookupError, UnicodeError):
+            return chunk.decode(fallback, errors="replace")
+        return chunk.decode("utf-8", errors="replace")
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -98,30 +112,40 @@ def _port_conflicts(ports: set[int]) -> list[dict[str, Any]]:
     if not ports:
         return []
     conflicts: dict[int, list[dict[str, Any]]] = {}
+
+    def record_listeners(connections: list[Any], process: psutil.Process | None = None) -> None:
+        for connection in connections:
+            if connection.status != psutil.CONN_LISTEN or not connection.laddr:
+                continue
+            port = connection.laddr.port
+            if port not in ports:
+                continue
+            pid = process.pid if process is not None else connection.pid
+            name = process.info["name"] if process is not None else None
+            if process is None and pid is not None:
+                with suppress(psutil.Error, OSError):
+                    name = psutil.Process(pid).name()
+            conflicts.setdefault(port, []).append(
+                {"port": port, "host": connection.laddr.ip, "pid": pid, "name": name}
+            )
+
     try:
-        sockets = psutil.net_connections(kind="tcp")
+        connections = psutil.net_connections(kind="tcp")
     except (psutil.Error, OSError):
-        sockets = []
-    for connection in sockets:
-        if connection.status != psutil.CONN_LISTEN or not connection.laddr:
-            continue
-        port = connection.laddr.port
-        if port not in ports:
-            continue
-        name = None
-        if connection.pid is not None:
-            with suppress(psutil.Error):
-                name = psutil.Process(connection.pid).name()
-        conflicts.setdefault(port, []).append(
-            {
-                "port": port,
-                "host": connection.laddr.ip,
-                "pid": connection.pid,
-                "name": name,
-            }
-        )
+        # macOS restricts the system-wide query, but exposes sockets owned by the caller.
+        for process in psutil.process_iter(["pid", "name"]):
+            with suppress(psutil.AccessDenied, psutil.NoSuchProcess, OSError):
+                record_listeners(process.net_connections(kind="tcp"), process)
+    else:
+        record_listeners(connections)
+
+    addresses = (
+        (socket.AF_INET, "127.0.0.1"),
+        (socket.AF_INET, "0.0.0.0"),
+        (socket.AF_INET6, "::"),
+    )
     for port in sorted(ports - conflicts.keys()):
-        for family, host in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        for family, host in addresses:
             try:
                 listener = socket.socket(family)
             except OSError:
@@ -132,8 +156,6 @@ def _port_conflicts(ports: set[int]) -> list[dict[str, Any]]:
                         listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
                     if os.name == "nt":
                         listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                    else:
-                        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     listener.bind((host, port))
                 except OSError as error:
                     # Unsupported address families do not indicate a conflict.
@@ -565,14 +587,18 @@ class ProcessSupervisor:
         mirror = Path(run.record.mirror_log_path) if run.record.mirror_log_path else None
         while not stream.at_eof():
             try:
-                chunk = await stream.readuntil(b"\n")
+                try:
+                    chunk = await stream.readuntil(b"\n")
+                except asyncio.LimitOverrunError as error:
+                    chunk = await stream.readexactly(error.consumed)
             except asyncio.IncompleteReadError as error:
                 chunk = error.partial
-            except asyncio.LimitOverrunError as error:
-                chunk = await stream.readexactly(error.consumed)
+            except OSError:
+                # The Windows proactor can report a broken or reset pipe during exit.
+                break
             if not chunk:
                 break
-            output = chunk.decode("utf-8", errors="replace")
+            output = _decode_output(chunk, run.spec.encoding)
             if run.log_regex is not None and not run.log_ready:
                 run.log_ready = bool(run.log_regex.search(strip_ansi(output.rstrip("\r\n"))))
             self.log_hub.append(log_path, output, mirror_path=mirror)
@@ -724,7 +750,7 @@ class ProcessSupervisor:
         ]
         temporary = self.state_dir / "state.json.tmp"
         temporary.write_text(json.dumps(records), encoding="utf-8")
-        temporary.replace(self.state_dir / "state.json")
+        atomic_replace(temporary, self.state_dir / "state.json")
 
     async def recover(self) -> list[RunRecord]:
         """Adopt persisted runs whose live PID and creation time still match."""

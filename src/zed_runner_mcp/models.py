@@ -1,9 +1,10 @@
 """Configuration, runtime state, and diagnostic data shared by the runner."""
 
+import re
 from enum import Enum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 Port = Annotated[int, Field(ge=1, le=65535)]
 Source = Literal["tasks_json", "runner_toml", "merged"]
@@ -63,8 +64,32 @@ class ServiceSpec(BaseModel):
     allow_agent_control: bool = True
     env_file: str | None = None
     mirror_log_to_zed: bool = False
+    encoding: str = Field(default="utf-8", min_length=1)
+    error_regex: str | None = None
     ready_check: ReadyCheckSpec | None = None
     debug: DebugSpec | None = None
+
+    @field_validator("encoding")
+    @classmethod
+    def _validate_encoding(cls, value: str) -> str:
+        if value.lower() != "auto":
+            try:
+                b"\x00".decode(value, errors="replace")
+            except UnicodeError:
+                pass
+            except LookupError as error:
+                raise ValueError(f"Unknown text encoding: {value!r}") from error
+        return value
+
+    @field_validator("error_regex")
+    @classmethod
+    def _validate_error_regex(cls, value: str | None) -> str | None:
+        if value is not None:
+            try:
+                re.compile(value)
+            except re.error as error:
+                raise ValueError(f"Invalid error regex: {error}") from error
+        return value
 
 
 class RunRecord(BaseModel):

@@ -72,13 +72,20 @@ def test_merge_strict_allowlist_and_environment(
     monkeypatch.setenv("INHERITED", "host-only")
     monkeypatch.delenv("MISSING_RUNNER_SETTING", raising=False)
     (tmp_path / ".env").write_text(
-        "export SHARED=dotenv\nFROM_FILE=\"a # value\" # comment\nLITERAL='${SHARED}'\n",
+        "export SHARED=dotenv\n"
+        "FROM_FILE=\"a # value\" # comment\n"
+        "FROM_HOST=${INHERITED}\n"
+        "LITERAL='${SHARED}'\n",
         encoding="utf-8",
     )
     (zed / "tasks.json").write_text(
         """
         [
-            {"label": "Build + Serve", "command": "old", "env": {"SHARED": "task", "TASK": "yes"}},
+            {
+                "label": "Build + Serve",
+                "command": "old",
+                "env": {"SHARED": "task", "TASK": "${FROM_HOST}-task"}
+            },
             {"label": "Build + Serve", "command": "echo", "allow_agent_control": true,},
             {"label": "API helper", "command": "node",},
         ]
@@ -95,11 +102,12 @@ def test_merge_strict_allowlist_and_environment(
         [services.build-serve]
         command = "$ZED_WORKTREE_ROOT/bin/run"
         cwd = "${ZED_WORKTREE_ROOT}"
-        args = ["${MISSING_RUNNER_SETTING:-serve}", "${SHARED}"]
+        args = ["${MISSING_RUNNER_SETTING:-serve}", "${SHARED}", "${INHERITED}"]
         before_start = [{command = "${ZED_WORKTREE_ROOT}/setup", args = ["${SHARED}"]}]
         allow_agent_control = true
         [services.build-serve.env]
         SHARED = "runner"
+        RUNNER = "${TASK}-runner"
         [services.build-serve.ready_check]
         http_url = "http://127.0.0.1:${MISSING_RUNNER_SETTING:-8080}/status"
         [services.build-serve.debug]
@@ -124,14 +132,19 @@ def test_merge_strict_allowlist_and_environment(
     assert first.source == "merged" and first.allow_agent_control and first.mirror_log_to_zed
     assert first.command == f"{tmp_path.resolve()}/bin/run"
     assert first.cwd == str(tmp_path.resolve())
-    assert first.args == ["serve", "runner"]
+    assert first.args == ["serve", "runner", "host-only"]
     hook = first.before_start[0]
     assert hook.command == f"{tmp_path.resolve()}/setup"
     assert hook.args == ["runner"]
     assert first.env_file == str(tmp_path / ".env")
-    assert first.env["SHARED"] == "runner" and first.env["TASK"] == "yes"
-    assert first.env["FROM_FILE"] == "a # value" and first.env["INHERITED"] == "host-only"
-    assert first.env["LITERAL"] == "${SHARED}"
+    assert first.env == {
+        "SHARED": "runner",
+        "FROM_FILE": "a # value",
+        "FROM_HOST": "host-only",
+        "LITERAL": "${SHARED}",
+        "TASK": "host-only-task",
+        "RUNNER": "host-only-task-runner",
+    }
     assert first.debug.extra_env == {"SHARED": "debug"}
     assert first.debug.extra_args == ["debug"]
     assert first.ready_check.http_url == "http://127.0.0.1:8080/status"

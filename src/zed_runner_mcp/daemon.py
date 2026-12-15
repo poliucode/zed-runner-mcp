@@ -393,7 +393,7 @@ class _Daemon:
             raise HTTPException(404, "Unknown operation")
         return _response(operation)
 
-    def log_path(self, options: _LogRequest) -> Path:
+    def resolve_log(self, options: _LogRequest) -> tuple[Path, ServiceSpec | None]:
         workspace = validate_workspace_path(options.workspace_path)
         selector = options.run_id
         state = self.supervisor.get_state(workspace, options.service_id)
@@ -402,11 +402,20 @@ class _Daemon:
                 selector = record.run_id
             elif selector == "previous" and state.last_run and state.current_run:
                 selector = state.last_run.run_id
-        return self.logs.find_log(workspace, options.service_id, selector)
+        path = self.logs.find_log(workspace, options.service_id, selector)
+        return path, state.spec if state is not None else None
 
     async def read_logs(self, request: Request) -> JSONResponse:
         options = await _payload(request, _ReadLog)
-        path = self.log_path(options)
+        path, spec = self.resolve_log(options)
+        error_regex = spec.error_regex if spec is not None else None
+        if options.mode == "errors" and error_regex is None:
+            # Archived logs remain readable even if their service configuration has changed.
+            with suppress(OSError, ValueError):
+                _, services = await self.catalog(options)
+                spec = next((item for item in services if item.id == options.service_id), None)
+                if spec is not None:
+                    error_regex = spec.error_regex
         return _response(
             await asyncio.to_thread(
                 self.logs.read_logs,
@@ -416,6 +425,7 @@ class _Daemon:
                 tail_lines=options.tail_lines,
                 max_bytes=options.max_bytes,
                 mode=options.mode,
+                error_regex=error_regex,
                 strip_ansi_codes=options.strip_ansi,
                 redact=options.redact,
             )
@@ -423,7 +433,7 @@ class _Daemon:
 
     async def search_logs(self, request: Request) -> JSONResponse:
         options = await _payload(request, _SearchLog)
-        path = self.log_path(options)
+        path, _ = self.resolve_log(options)
         return _response(
             await asyncio.to_thread(
                 self.logs.search_logs,

@@ -62,6 +62,19 @@ def read_endpoint(state_dir: Path) -> DaemonEndpoint | None:
         return None
 
 
+def atomic_replace(temporary: Path, target: Path, *, retries: int = 5) -> None:
+    """Replace a file atomically, retrying transient sharing failures on Windows."""
+    attempts = max(1, retries)
+    for attempt in range(attempts):
+        try:
+            temporary.replace(target)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt + 1 == attempts:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
 def write_endpoint(record: DaemonEndpoint) -> None:
     """Publish the endpoint atomically with owner-only permissions on POSIX."""
     descriptor, name = mkstemp(prefix=".daemon-", dir=record.state_dir)
@@ -74,14 +87,7 @@ def write_endpoint(record: DaemonEndpoint) -> None:
             stream.write(record.model_dump_json() + "\n")
             stream.flush()
             os.fsync(stream.fileno())
-        for attempt in range(5):
-            try:
-                temporary.replace(target)
-                break
-            except PermissionError:
-                if attempt == 4:
-                    raise
-                time.sleep(0.02 * (attempt + 1))
+        atomic_replace(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
 

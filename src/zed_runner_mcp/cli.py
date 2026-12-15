@@ -3,18 +3,21 @@
 import argparse
 import asyncio
 import json
+import math
 import os
 import re
 import shutil
 import sys
 from pathlib import Path
+from textwrap import shorten
 from typing import Any
 
 from pydantic import TypeAdapter
 
 from . import __version__
 from .client import DaemonClient, DaemonError, resolve_state_dir
-from .models import ServiceStatus
+from .init_project import init_workspace
+from .models import ServiceRuntimeState, ServiceStatus
 from .zed_bridge import detect_zed_paths
 
 _JSON = TypeAdapter(Any)
@@ -77,6 +80,18 @@ def _cli_parser() -> argparse.ArgumentParser:
     local.add_argument("--local", action="store_true", help="Use the installed executable")
     local.add_argument("--executable", type=Path, help="Use the specified MCP executable path")
 
+    init = commands.add_parser("init", help="Scaffold workspace tasks and runner configuration")
+    init.add_argument("--workspace", type=Path, default=Path.cwd())
+    init.add_argument("--force", action="store_true")
+    init.add_argument("--dry-run", action="store_true")
+
+    watch = commands.add_parser("watch", help="Display workspace services and recent logs")
+    watch.add_argument("--workspace", type=Path, default=Path.cwd())
+    watch.add_argument("--service", metavar="ID")
+    watch.add_argument("--interval", type=float, default=1.0, metavar="SEC")
+    watch.add_argument("--tail", type=int, default=20, metavar="N")
+    watch.add_argument("--once", action="store_true")
+
     for command in ("status", "start", "stop", "restart", "logs", "open-log"):
         service = commands.add_parser(command)
         service.add_argument("--workspace", type=Path, default=Path.cwd())
@@ -103,10 +118,14 @@ def _snippet(client: str, *, local: bool, executable: Path | None) -> None:
     if executable is not None:
         command, args = str(executable.expanduser().resolve()), []
     elif local:
-        name = "zed-runner-mcp.exe" if os.name == "nt" else "zed-runner-mcp"
-        installed = Path(sys.executable).with_name(name)
-        command = str(installed) if installed.is_file() else (shutil.which(name) or name)
-        args = []
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        if os.name == "nt" and pythonw.is_file():
+            command, args = str(pythonw), ["-m", "zed_runner_mcp"]
+        else:
+            name = "zed-runner-mcp.exe" if os.name == "nt" else "zed-runner-mcp"
+            installed = pythonw.with_name(name)
+            command = str(installed) if installed.is_file() else (shutil.which(name) or name)
+            args = []
     if client == "codex":
         print("[mcp_servers.zed-runner-mcp]")
         print(f"command = {json.dumps(command, ensure_ascii=False)}")
@@ -197,6 +216,66 @@ async def _show_logs(client: DaemonClient, options: argparse.Namespace) -> int:
     return 0
 
 
+def _status_row(state: ServiceRuntimeState) -> tuple[str, ...]:
+    run = state.current_run or state.last_run
+    ports = set(state.spec.ports)
+    if state.spec.ready_check and state.spec.ready_check.tcp_port is not None:
+        ports.add(state.spec.ready_check.tcp_port)
+    if run and run.mode == "debug" and state.spec.debug and state.spec.debug.port is not None:
+        ports.add(state.spec.debug.port)
+    return (
+        state.spec.id,
+        state.status.value,
+        run.mode if run else "-",
+        str(run.pid) if run and run.pid is not None else "-",
+        ",".join(map(str, sorted(ports))) or "-",
+        shorten(run.caller, width=24, placeholder="...") if run else "-",
+        shorten(run.error, width=80, placeholder="...") if run and run.error else "-",
+    )
+
+
+async def _watch(client: DaemonClient, options: argparse.Namespace) -> int:
+    while True:
+        states = await client.get_service_status(options.workspace)
+        assert isinstance(states, list)
+        if options.service is not None:
+            watched = next((state for state in states if state.spec.id == options.service), None)
+            if watched is None:
+                raise ValueError(f"Unknown service {options.service!r}")
+        else:
+            first = states[0] if states else None
+            watched = next((state for state in states if state.current_run), first)
+
+        rows = [
+            ("SERVICE", "STATUS", "MODE", "PID", "PORTS", "CALLER", "ERROR"),
+            *(_status_row(state) for state in states),
+        ]
+        widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
+        lines = [
+            "  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
+            for row in rows
+        ]
+        if watched is None:
+            lines.extend(["", "No services configured."])
+        else:
+            lines.extend(["", f"Recent logs for {watched.spec.id}"])
+            try:
+                logs = await client.read_service_logs(
+                    options.workspace, watched.spec.id, tail_lines=options.tail
+                )
+            except DaemonError as error:
+                if error.status_code != 404:
+                    raise
+                lines.append("No logs yet.")
+            else:
+                lines.extend(logs.lines or ["No recent logs."])
+        clear = "\x1b[2J\x1b[H" if not options.once and sys.stdout.isatty() else ""
+        print(clear + "\n".join(lines), flush=True)
+        if options.once:
+            return 0
+        await asyncio.sleep(options.interval)
+
+
 async def _run_cli(options: argparse.Namespace, state_dir: Path) -> int:
     client = DaemonClient(state_dir)
     command = options.command
@@ -209,6 +288,8 @@ async def _run_cli(options: argparse.Namespace, state_dir: Path) -> int:
         return 0
     if command == "logs":
         return await _show_logs(client, options)
+    if command == "watch":
+        return await _watch(client, options)
     if command == "open-log":
         log = await client.read_service_logs(options.workspace, options.service_id, tail_lines=0)
         _print_json(await client.open_in_zed(log.log_path))
@@ -248,17 +329,27 @@ async def _run_cli(options: argparse.Namespace, state_dir: Path) -> int:
 
 def main_cli(argv: list[str] | None = None) -> int:
     """Run the human-facing runner command-line client."""
-    options = _cli_parser().parse_args(argv)
+    parser = _cli_parser()
+    options = parser.parse_args(argv)
+    if options.command == "watch":
+        if not math.isfinite(options.interval) or options.interval <= 0:
+            parser.error("--interval must be a positive finite number")
+        if options.tail < 0:
+            parser.error("--tail must be nonnegative")
     if options.command == "snippet":
         _snippet(options.client, local=options.local, executable=options.executable)
         return 0
     try:
+        if options.command == "init":
+            plan = init_workspace(options.workspace, force=options.force, dry_run=options.dry_run)
+            _print_json(plan)
+            return 0
         return asyncio.run(_run_cli(options, resolve_state_dir(options.state_dir)))
     except (DaemonError, OSError, ValueError) as error:
         print(f"zed-runner: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        return 130
+        return 0 if options.command == "watch" else 130
 
 
 if __name__ == "__main__":

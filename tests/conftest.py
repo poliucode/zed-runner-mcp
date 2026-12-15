@@ -76,6 +76,8 @@ async def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterat
         "import time\n"
         "from pathlib import Path\n\n"
         "print('ERROR sample token=demo-log-secret', flush=True)\n"
+        "if os.environ.get('RUNNER_TEST_PRIVATE') == 'hidden-process-environment-value':\n"
+        "    print('host environment inherited', flush=True)\n"
         "print('READY ' + os.environ.get('RUNNER_TEST_MODE', 'run'), flush=True)\n"
         "while not Path('emit').exists():\n"
         "    time.sleep(0.03)\n"
@@ -83,8 +85,16 @@ async def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterat
         "time.sleep(120)\n",
         encoding="utf-8",
     )
+    (workspace / ".env").write_text("RUNNER_FILE_TOKEN=dotenv-token\n", encoding="utf-8")
     (config / "tasks.json").write_text(
-        json.dumps([{"label": "Demo API", "command": sys.executable, "args": ["-u", str(script)]}]),
+        json.dumps([
+            {
+                "label": "Demo API",
+                "command": sys.executable,
+                "args": ["-u", str(script)],
+                "env": {"RUNNER_TASK_TOKEN": "task-token"},
+            }
+        ]),
         encoding="utf-8",
     )
     (config / "runner.toml").write_text(
@@ -97,6 +107,9 @@ async def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterat
         log_regex = "^READY"
         timeout_sec = 8
         interval_sec = 0.05
+
+        [services.demo-api.env]
+        RUNNER_CONFIG_TOKEN = "runner-token"
 
         [services.demo-api.debug.extra_env]
         RUNNER_TEST_MODE = "debug"

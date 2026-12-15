@@ -56,7 +56,11 @@ async def test_lazy_spawn_auth_shared_service_and_shutdown(runner: Any) -> None:
         assert "token" not in authorized.json()
 
     (spec,) = await first.list_services(runner.workspace)
-    assert spec.env["RUNNER_TEST_PRIVATE"] == "[REDACTED]"
+    assert spec.env == {
+        "RUNNER_FILE_TOKEN": "[REDACTED]",
+        "RUNNER_TASK_TOKEN": "[REDACTED]",
+        "RUNNER_CONFIG_TOKEN": "[REDACTED]",
+    }
     start = await first.start_service(runner.workspace, runner.service_id, idempotency_key="unique")
     duplicate = await second.start_service(
         runner.workspace,
@@ -69,11 +73,10 @@ async def test_lazy_spawn_auth_shared_service_and_shutdown(runner: Any) -> None:
     assert isinstance(state, ServiceRuntimeState) and state.current_run is not None
     child = psutil.Process(state.current_run.pid)
     assert state.current_run.run_id == start["run_id"]
-    assert state.spec.env["RUNNER_TEST_PRIVATE"] == "[REDACTED]"
-    assert any(
-        "READY" in line
-        for line in (await second.read_service_logs(runner.workspace, runner.service_id)).lines
-    )
+    assert state.spec.env == spec.env
+    logs = await second.read_service_logs(runner.workspace, runner.service_id)
+    assert "host environment inherited" in logs.lines
+    assert "READY run" in logs.lines
     (workspace,) = await second.discover_workspaces(include_zed=False)
     assert workspace.paths == [str(runner.workspace)]
     db = runner.profile / "db" / "0-stable" / "db.sqlite"
@@ -125,6 +128,30 @@ async def test_idle_waits_for_active_service_and_archives_remain(
         run_id=start["run_id"],
     )
     assert "READY" in archived.text
+
+
+async def test_error_regex_is_applied_to_active_and_archived_logs(runner: Any) -> None:
+    config = runner.workspace / ".zed" / "runner.toml"
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            "[services.demo-api]\n",
+            '[services.demo-api]\nerror_regex = "^host environment inherited$"\n',
+        ),
+        encoding="utf-8",
+    )
+    client = runner.client
+    start = await client.start_service(runner.workspace, runner.service_id)
+    assert start["status"] == ServiceStatus.READY
+    active = await client.read_service_logs(
+        runner.workspace, runner.service_id, mode="errors", tail_lines=1
+    )
+    assert active.lines == ["host environment inherited"]
+
+    await client.shutdown_daemon()
+    archived = await client.read_service_logs(
+        runner.workspace, runner.service_id, run_id=start["run_id"], mode="errors", tail_lines=1
+    )
+    assert archived.lines == active.lines
 
 
 async def test_bad_metadata_is_replaced_and_log_paths_are_scoped(runner: Any) -> None:

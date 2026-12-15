@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from zed_runner_mcp.logs import LogHub, redact_secrets, strip_ansi
 
 
@@ -72,6 +74,41 @@ def test_error_windows_merge_and_stay_in_budget(tmp_path: Path) -> None:
     bounded = hub.read_logs(path, mode="errors", tail_lines=5, max_bytes=15)
     assert bounded.truncated and len(bounded.text.encode()) <= 15
     assert "Caused by" in bounded.text
+
+
+@pytest.mark.parametrize(
+    ("line", "is_error"),
+    [
+        ("INFO FailureAnalyzer registered", False),
+        ("INFO DefaultFailureHandler initialized", False),
+        ("INFO failover enabled", False),
+        ("INFO failure retry interval configured", False),
+        ("ERROR something broke", True),
+        ("SEVERE: cannot connect", True),
+        ("Traceback (most recent call last):", True),
+        ("Caused by: bad input", True),
+        ("java.lang.NullPointerException: missing value", True),
+        ("panic: invalid memory address", True),
+        ("TypeError: undefined value", True),
+        ("[FAIL] assertion", True),
+        ("FAILED test_service", True),
+        ("BUILD FAILURE", True),
+    ],
+)
+def test_default_error_matches(tmp_path: Path, line: str, is_error: bool) -> None:
+    hub = LogHub(tmp_path)
+    path, _ = hub.create_log(tmp_path, "build", "one")
+    hub.append(path, line)
+    assert hub.read_logs(path, mode="errors").lines == ([line] if is_error else [])
+
+
+def test_custom_error_regex_overrides_default(tmp_path: Path) -> None:
+    hub = LogHub(tmp_path)
+    path, _ = hub.create_log(tmp_path, "build", "one")
+    hub.append(path, "ERROR ordinary diagnostic\nBUILD_BROKEN dependencies\n" + "context\n" * 15)
+    assert hub.read_logs(path, mode="errors", tail_lines=1).lines == ["ERROR ordinary diagnostic"]
+    custom = hub.read_logs(path, mode="errors", tail_lines=1, error_regex=r"^BUILD_BROKEN\b")
+    assert custom.lines == ["BUILD_BROKEN dependencies"]
 
 
 def test_retention_caps_and_cursors_survive_trim(tmp_path: Path) -> None:

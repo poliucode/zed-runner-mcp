@@ -48,6 +48,12 @@ def _tasks(value: Any) -> list[dict[str, Any]]:
     return [_table(task, "task") for task in value]
 
 
+def _task_id(label: str) -> str:
+    ascii_label = unicodedata.normalize("NFKD", label).encode("ascii", "ignore").decode()
+    base = re.sub(r"[^a-z0-9]+", "-", ascii_label.lower()).strip("-") or "task"
+    return f"task-{base}" if _WINDOWS_RESERVED.fullmatch(base) else base
+
+
 def _task_specs(path: Path) -> dict[str, dict[str, Any]]:
     if not path.is_file():
         return {}
@@ -56,10 +62,7 @@ def _task_specs(path: Path) -> dict[str, dict[str, Any]]:
         label = task.get("label")
         if not isinstance(label, str) or not label.strip():
             raise ValueError("Every Zed task needs a nonempty label")
-        ascii_label = unicodedata.normalize("NFKD", label).encode("ascii", "ignore").decode()
-        base = re.sub(r"[^a-z0-9]+", "-", ascii_label.lower()).strip("-") or "task"
-        if _WINDOWS_RESERVED.fullmatch(base):
-            base = f"task-{base}"
+        base = _task_id(label)
         service_id = base
         suffix = 2
         while service_id in specs:
@@ -74,8 +77,11 @@ def _merge_tasks(
     overrides: dict[str, Any],
     *,
     strict: bool,
-) -> dict[str, dict[str, Any]]:
-    specs = dict(tasks)
+) -> dict[str, tuple[dict[str, Any], tuple[Any, ...]]]:
+    specs = {
+        service_id: (task, (task["env"],) if "env" in task else ())
+        for service_id, task in tasks.items()
+    }
     matched: set[str] = set()
     for service_id, raw_override in overrides.items():
         override = _table(raw_override, f"services.{service_id}")
@@ -102,7 +108,7 @@ def _merge_tasks(
 
         base = task or {}
         merged = {**base, **override}
-        for key in ("env", "ready_check", "debug"):
+        for key in ("ready_check", "debug"):
             if key in base and key in override:
                 merged[key] = {**_table(base[key], key), **_table(override[key], key)}
         if "extra_env" in base.get("debug", {}) and "extra_env" in override.get("debug", {}):
@@ -119,7 +125,8 @@ def _merge_tasks(
                 else override.get("allow_agent_control", True)
             ),
         )
-        specs[service_id] = merged
+        env_layers = tuple(layer["env"] for layer in (base, override) if "env" in layer)
+        specs[service_id] = merged, env_layers
     return specs
 
 
@@ -170,6 +177,7 @@ def _load_env_file(path: Path, inherited: dict[str, str], workspace: Path) -> di
 
 def _build_service(
     data: dict[str, Any],
+    env_layers: tuple[Any, ...],
     runner: dict[str, Any],
     workspace: Path,
     strict: bool,
@@ -179,33 +187,39 @@ def _build_service(
     data.setdefault("mirror_log_to_zed", runner.get("mirror_log_to_zed", False))
     if strict and data["source"] == "tasks_json":
         data["allow_agent_control"] = False
-    env = dict(os.environ)
+    lookup_env = dict(os.environ)
+    explicit_env: dict[str, str] = {}
     env_file = data.get("env_file", runner.get("env_file"))
     if env_file is None and (workspace / ".env").is_file():
         env_file = ".env"
     if env_file is not None:
-        env_path = workspace / Path(_expand(env_file, env, workspace)).expanduser()
-        env.update(_load_env_file(env_path, env, workspace))
+        env_path = workspace / Path(_expand(env_file, lookup_env, workspace)).expanduser()
+        explicit_env.update(_load_env_file(env_path, lookup_env, workspace))
+        lookup_env.update(explicit_env)
         data["env_file"] = str(env_path.resolve())
-    service_env = _table(data.get("env", {}), "env")
-    env.update(_expand(service_env, {**env, **service_env}, workspace))
-    data["env"] = env
+    for layer in env_layers:
+        service_env = _table(layer, "env")
+        expanded = _expand(service_env, {**lookup_env, **service_env}, workspace)
+        explicit_env.update(expanded)
+        lookup_env.update(expanded)
+    data["env"] = explicit_env
     for key in ("command", "args", "cwd", "before_start"):
         if key in data:
-            data[key] = _expand(data[key], env, workspace)
+            data[key] = _expand(data[key], lookup_env, workspace)
     data["cwd"] = str((workspace / Path(data.get("cwd") or ".").expanduser()).resolve())
     if ready := data.get("ready_check"):
         data["ready_check"] = {
             **ready,
-            "http_url": _expand(ready.get("http_url"), env, workspace),
+            "http_url": _expand(ready.get("http_url"), lookup_env, workspace),
         }
     if debug := data.get("debug"):
         debug_env = _table(debug.get("extra_env", {}), "debug.extra_env")
-        debug_env = _expand(debug_env, {**env, **debug_env}, workspace)
+        debug_env = _expand(debug_env, {**lookup_env, **debug_env}, workspace)
+        debug_lookup = {**lookup_env, **debug_env}
         data["debug"] = {
             **debug,
             "extra_env": debug_env,
-            "extra_args": _expand(debug.get("extra_args", []), {**env, **debug_env}, workspace),
+            "extra_args": _expand(debug.get("extra_args", []), debug_lookup, workspace),
         }
     hook = data.get("before_start")
     if isinstance(hook, (str, dict)):
@@ -231,7 +245,10 @@ def load_workspace_services(
     overrides = _table(config.get("services", {}), "services")
     strict = strict_allowlist or runner.get("strict_allowlist") is True
     specs = _merge_tasks(tasks, overrides, strict=strict)
-    return [_build_service(data, runner, workspace, strict) for data in specs.values()]
+    return [
+        _build_service(data, env_layers, runner, workspace, strict)
+        for data, env_layers in specs.values()
+    ]
 
 
 def build_zed_debug_attach_config(service: ServiceSpec) -> dict[str, Any]:

@@ -64,25 +64,31 @@ def _daemon_executable() -> str:
 
 
 def _spawn_daemon(state_dir: Path) -> subprocess.Popen[bytes]:
-    options: dict[str, Any] = {}
+    command = [_daemon_executable(), "-m", "zed_runner_mcp.daemon", "--state-dir", str(state_dir)]
+    options = {
+        "cwd": state_dir,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
     if os.name == "nt":
-        options["creationflags"] = (
-            subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
-        )
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         startupinfo = subprocess.STARTUPINFO()
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startupinfo.wShowWindow = subprocess.SW_HIDE
-        options["startupinfo"] = startupinfo
+        try:
+            process = subprocess.Popen(
+                command,
+                creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB,
+                startupinfo=startupinfo,
+                **options,
+            )
+        except OSError:
+            process = subprocess.Popen(
+                command, creationflags=flags, startupinfo=startupinfo, **options
+            )
     else:
-        options["start_new_session"] = True
-    process = subprocess.Popen(
-        [_daemon_executable(), "-m", "zed_runner_mcp.daemon", "--state-dir", str(state_dir)],
-        cwd=state_dir,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        **options,
-    )
+        process = subprocess.Popen(command, start_new_session=True, **options)
     # Reap the detached child if this client process remains alive.
     Thread(target=process.wait, daemon=True, name="zed-runner-daemon-reaper").start()
     return process

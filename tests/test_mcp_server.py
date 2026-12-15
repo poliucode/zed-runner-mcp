@@ -43,12 +43,18 @@ async def test_mcp_service_lifecycle_logs_and_zed_diagnostics(runner: Any) -> No
     service = {**workspace, "service_id": runner.service_id}
     listed = await _call(mcp, "list_services", **workspace)
     assert listed[0]["id"] == runner.service_id and listed[0]["allow_agent_control"]
+    assert listed[0]["env"] == {
+        "RUNNER_FILE_TOKEN": "[REDACTED]",
+        "RUNNER_TASK_TOKEN": "[REDACTED]",
+        "RUNNER_CONFIG_TOKEN": "[REDACTED]",
+    }
     start = await _call(mcp, "start_service", **service, wait_timeout_sec=8)
     assert start["status"] == "ready", start
     operation = await _call(mcp, "get_operation", operation_id=start["operation_id"])
     assert operation["status"] == "succeeded"
     status = await _call(mcp, "get_service_status", **service)
     assert status["current_run"]["run_id"] == start["run_id"]
+    assert status["spec"]["env"] == listed[0]["env"]
     statuses = await _call(mcp, "get_service_status", **workspace)
     assert statuses[0]["status"] == "ready"
 

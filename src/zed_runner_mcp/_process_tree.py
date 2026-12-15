@@ -3,6 +3,7 @@
 import asyncio
 import ctypes
 import os
+import shutil
 import signal
 import subprocess
 from contextlib import suppress
@@ -161,7 +162,7 @@ class ProcessTree:
                 with suppress(ProcessLookupError):
                     group = os.getpgid(self.pid) == self.pid
             if group:
-                with suppress(ProcessLookupError):
+                with suppress(ProcessLookupError, PermissionError):
                     os.killpg(self.pid, signal.SIGTERM)
             elif was_alive and self.identity is not None:
                 with suppress(psutil.NoSuchProcess):
@@ -174,7 +175,7 @@ class ProcessTree:
             self.job.close()
             self.job = None
         if group:
-            with suppress(ProcessLookupError):
+            with suppress(ProcessLookupError, PermissionError):
                 os.killpg(self.pid, signal.SIGKILL)
         if _WINDOWS and self.alive and self.identity is not None:
             with suppress(psutil.Error):
@@ -203,7 +204,7 @@ class ProcessTree:
     def _group_alive(self) -> bool:
         try:
             os.killpg(self.pid, 0)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             return False
         return True
 
@@ -268,7 +269,13 @@ async def spawn_tree(
     if shell:
         child = await asyncio.create_subprocess_shell(command, **options)
     else:
-        child = await asyncio.create_subprocess_exec(command, *args, **options)
+        try:
+            child = await asyncio.create_subprocess_exec(command, *args, **options)
+        except FileNotFoundError:
+            # Windows executable lookup can miss package managers installed as .cmd shims.
+            if not _WINDOWS or (resolved := shutil.which(command, path=env.get("PATH"))) is None:
+                raise
+            child = await asyncio.create_subprocess_exec(resolved, *args, **options)
 
     job = None
     try:

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from threading import RLock
 
+from ._ipc import atomic_replace
 from .models import LogReadResult, LogSearchMatch
 
 _ANSI = re.compile(
@@ -22,7 +23,11 @@ _ASSIGNMENT = re.compile(
 _JDBC_USER = re.compile(r"(?i)(jdbc:[^\s]*?[?;&](?:user|username)=)[^&;\s\"']+")
 _JDBC_AUTHORITY = re.compile(r"(?i)(jdbc:[\w:+.-]+://)[^/@\s:]+:[^/@\s]+@")
 _ORACLE_AUTH = re.compile(r"(?i)(jdbc:oracle:thin:)[^\s/@]+/[^\s@]+@")
-_ERROR = re.compile(r"ERROR|FATAL|Exception|Traceback|Caused by|panic|FAIL", re.IGNORECASE)
+_ERROR = re.compile(
+    r"\b(?:ERROR|FATAL|SEVERE|CRITICAL|Traceback|FAIL(?:ED|URE)?)\b"
+    r"|\b(?:Caused by|panic):"
+    r"|\b(?:[A-Za-z_][A-Za-z0-9_.$]*)?(?:Exception|Error)\b(?=:|\s|$)"
+)
 _COMPONENT = re.compile(r"[A-Za-z0-9_-]+")
 _RESERVED = re.compile(r"(?i:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])")
 _REDACTED = "[REDACTED]"
@@ -72,12 +77,12 @@ def _offset(log_path: Path) -> int:
         return 0
 
 
-def _error_indices(lines: list[str]) -> list[int]:
+def _error_indices(lines: list[str], pattern: re.Pattern[str]) -> list[int]:
     """Merge windows around matching lines and return each selected index once."""
     selected: list[int] = []
     end = 0
     for index, line in enumerate(lines):
-        if _ERROR.search(line):
+        if pattern.search(line):
             start = max(end, index - 3)
             end = min(len(lines), index + 13)
             selected.extend(range(start, end))
@@ -120,6 +125,7 @@ def _read_log(
     strip_ansi_codes: bool = True,
     redact: bool = True,
     predicate: Callable[[str], bool] | None = None,
+    error_regex: str | None = None,
 ) -> LogReadResult:
     if mode not in {"raw", "errors"}:
         raise ValueError(f"Unknown log read mode: {mode}")
@@ -145,8 +151,11 @@ def _read_log(
             _clean(chunk.removesuffix(b"\r").decode(errors="replace"), strip_ansi_codes, redact)
         )
 
+    pattern = _ERROR
     if mode == "errors":
-        indices = [index for index in _error_indices(lines) if index >= first]
+        if error_regex is not None:
+            pattern = re.compile(error_regex)
+        indices = [index for index in _error_indices(lines, pattern) if index >= first]
     else:
         indices = list(range(first, len(lines)))
     if predicate is not None:
@@ -157,8 +166,10 @@ def _read_log(
     output, count, byte_truncated = _fit_lines(lines, limited, max_bytes, newest_first=is_tail)
     context_truncated = False
     if is_tail and mode == "errors" and tail_lines and max_bytes and indices:
-        last_error = next(index for index in reversed(indices) if _ERROR.search(lines[index]))
-        if last_error not in limited[len(limited) - count :]:
+        last_error = next(
+            (index for index in reversed(indices) if pattern.search(lines[index])), None
+        )
+        if last_error is not None and last_error not in limited[len(limited) - count :]:
             # Keep an error visible when the post-error context would fill the entire tail.
             through_error = [index for index in indices if index <= last_error]
             if len(lines[last_error].encode()) > max_bytes:
@@ -318,7 +329,7 @@ class LogHub:
             cut = len(data) - len(retained)
         temporary = path.with_name(f".{path.name}.tmp")
         temporary.write_bytes(retained)
-        temporary.replace(path)
+        atomic_replace(temporary, path)
         if track_offset:
             cursor_file = _offset_path(path)
             cursor_file.write_text(str(_offset(path) + cut), encoding="ascii")
@@ -334,6 +345,7 @@ class LogHub:
         mode: str = "raw",
         strip_ansi_codes: bool = True,
         redact: bool = True,
+        error_regex: str | None = None,
     ) -> LogReadResult:
         """Read a tail or page. Use its absolute byte cursor for the next page."""
         with self._lock:
@@ -346,6 +358,7 @@ class LogHub:
                 mode=mode,
                 strip_ansi_codes=strip_ansi_codes,
                 redact=redact,
+                error_regex=error_regex,
             )
 
     def search_logs(

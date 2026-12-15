@@ -1,5 +1,9 @@
 # zed-runner-mcp
 
+[![CI](https://github.com/poliucode/zed-runner-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/poliucode/zed-runner-mcp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Python >=3.11](https://img.shields.io/badge/python-%3E%3D3.11-blue)](https://www.python.org/)
+
 [简体中文](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.md) · [Agent skill](skills/zed-runner/SKILL.md) · [Examples](examples/)
 
 **zed-runner-mcp** lets local agents run and diagnose development services defined in a Zed workspace. Antigravity, Codex, DSH, Claude Code, and Zed can share the same daemon, service state, and logs when they use the same runner state directory.
@@ -35,7 +39,7 @@ uv run zed-runner doctor
 uv run zed-runner snippet --client codex --local
 ```
 
-Use the generated absolute executable path in your client, or pass it explicitly to `snippet --executable PATH`. The executable is `.venv/Scripts/zed-runner-mcp.exe` on Windows and `.venv/bin/zed-runner-mcp` on macOS and Linux. For a standalone install, use `pipx install zed-runner-mcp` for an indexed release or `pipx install .` from the checkout, then run `zed-runner doctor` and `zed-runner snippet --client codex --local`.
+Copy the generated command and arguments into your client. To generate a snippet for a specific executable, use `snippet --executable PATH`. For a standalone install, use `pipx install zed-runner-mcp` for an indexed release or `pipx install .` from the checkout, then run `zed-runner doctor` and `zed-runner snippet --client codex --local`.
 
 Use the workspace containing `.zed/tasks.json` or `.zed/runner.toml`. For example, a task labelled `My Service` maps to `my-service` by default. Run these commands with `zed-runner` on PATH, or prefix them with `uv run` from the runner source checkout.
 
@@ -45,11 +49,23 @@ zed-runner start --workspace /path/to/workspace my-service
 zed-runner logs --workspace /path/to/workspace my-service --errors
 ```
 
-> **Windows stdio launchers:** If your MCP launcher wraps children in a Windows Job Object and you want the daemon and its services to survive individual chat disconnects, run `zed-runner daemon start` beforehand from a terminal outside the launcher's job. For a local checkout, use `uv run zed-runner daemon start`. Use the same state directory in the terminal and the MCP launcher.
+### Bootstrap and monitor a workspace in v0.2
+
+```sh
+zed-runner init --workspace /path/to/workspace --dry-run
+zed-runner init --workspace /path/to/workspace
+zed-runner watch --workspace /path/to/workspace
+```
+
+`init` detects Maven and Spring Boot (including Maven modules), Gradle, Node with a `dev` or `start` script (including Vite and Next.js), Python and FastAPI, and Go. It generates `.zed/tasks.json` and `.zed/runner.toml` when it finds services, plus `.zed/debug.json` when detected services have debugger attach settings. Review the generated commands and ports for your project. Existing files are skipped unless you pass `--force`. `--dry-run` prints the plan and generated contents without writing files. The command reminds you to ignore `.zed/logs/` when needed.
+
+Run `watch` in Zed's bottom terminal or any terminal. The dashboard shows service status, mode, PID, ports, caller, and the last error, plus a recent log tail. `--service ID` selects the log tail while the table still shows all services. By default the dashboard tails the first service with a current run, or the first service if none has one. It refreshes every second and requests the last 20 log lines. Use `--interval SEC` (positive and finite), `--tail N` (nonnegative), or `--once` for a single snapshot. Press Ctrl+C to exit.
 
 ## Client setup
 
-Merge the server entry into your existing configuration. The snippets use `uvx` and stdio. For a local install, use the absolute executable path as `command` and an empty `args` array, plus any runner flags you need. The `snippet --client` values are `antigravity`, `codex`, `claude`, `zed`, and `generic`.
+Merge the server entry into your existing configuration. The snippets below use `uvx` and stdio. For a local install, copy the command and arguments from `zed-runner snippet --local` for your client and append any MCP server flags you need. The `snippet --client` values are `antigravity`, `codex`, `claude`, `zed`, and `generic`.
+
+On Windows, `snippet --local` uses `pythonw.exe -m zed_runner_mcp` when `pythonw.exe` is available beside the running Python executable. It falls back to the installed `zed-runner-mcp.exe` launcher. The daemon starts with `CREATE_NO_WINDOW` and tries `CREATE_BREAKAWAY_FROM_JOB`. If that launch fails, it retries without the breakaway flag. If the launcher's Job Object still ties the daemon to the chat session, start it beforehand with `zed-runner daemon start` from an independent terminal using the same state directory.
 
 ### Antigravity
 
@@ -140,7 +156,7 @@ zed-runner-mcp --transport streamable-http --host 127.0.0.1 --port 8765
 
 ### .zed/tasks.json
 
-The runner accepts JSON with comments and trailing commas. The usual form is an array of task objects. The loader also accepts a single task, a `{"tasks": [...]}` wrapper, or an object keyed by task label. Each task needs a nonempty `label` and `command`. Task fields consumed by the runner include `args` (argument array), `cwd`, `env`, and `allow_concurrent_runs`. The runner normalizes labels into lowercase ASCII service IDs, hyphenates separators, and appends numeric suffixes to resolve collisions.
+The runner accepts JSON with comments and trailing commas. The usual form is an array of task objects. The loader also accepts a single task, a `{"tasks": [...]}` wrapper, or an object keyed by task label. Each task needs a nonempty label, and the resulting service needs a nonempty `command` after applying TOML overrides. Task fields consumed by the runner include `args` (argument array), `cwd`, `env`, and `allow_concurrent_runs`. The runner normalizes labels into lowercase ASCII service IDs, hyphenates separators, and appends numeric suffixes to resolve collisions.
 
 ### .zed/runner.toml
 
@@ -149,13 +165,15 @@ Use `[services.<id>]` to override a task with the same ID. Use `task_label` to s
 | Table | Keys and defaults |
 | --- | --- |
 | `[runner]` | `strict_allowlist` (default off), `env_file` (default inferred from workspace `.env` if it exists), `mirror_log_to_zed` (default `false`). |
-| `[services.<id>]` | `task_label`, `label` (task label or ID), `command`, `args` (default `[]`), `cwd` (workspace by default), `env` (string map), `env_file` (overrides the runner default), `allow_concurrent_runs` (default `false`), `ports` (default `[]`, checked for conflicts before launch), `graceful_timeout_sec` (default `5.0`), `depends_on` (service IDs, default `[]`), `before_start` (hooks, default `[]`), `allow_agent_control` (default `true` outside strict mode), `mirror_log_to_zed` (inherits runner default). |
+| `[services.<id>]` | `task_label`, `label` (task label or ID), `command`, `args` (default `[]`), `cwd` (workspace by default), `env` (string map), `env_file` (overrides the runner default), `allow_concurrent_runs` (default `false`), `ports` (default `[]`, checked for conflicts before launch), `graceful_timeout_sec` (default `5.0`), `depends_on` (service IDs, default `[]`), `before_start` (hooks, default `[]`), `allow_agent_control` (default `true` outside strict mode), `mirror_log_to_zed` (inherits runner default), `encoding` (default `"utf-8"`), `error_regex` (optional). |
 | `[services.<id>.ready_check]` | `http_url`, `http_status` (default `200`), `http_json_field` (dotted key path), `http_json_value` (expected value), `tcp_host` (default `"127.0.0.1"`), `tcp_port`, `log_regex`, `timeout_sec` (default `30.0`), `interval_sec` (default `0.5`). Every configured probe must pass. |
 | `[services.<id>.debug]` | `port` (checked for conflicts in debug mode), `extra_args` (appended in debug mode, default `[]`), `extra_env` (overrides in debug mode), `adapter_type` (explicit adapter or inferred from the executable), `request_name` (generated attach entry defaults to `"attach"`). Configure the executable to listen on the debugger port using its own flags or environment. |
 
 Service IDs use letters, digits, underscores, and hyphens. Service commands use an executable and a separate argument array. A `before_start` hook can be a shell string, an argv array, or a table with `command` and optional `args`. A single string or table is also accepted in place of a list of hooks.
 
-**Environment precedence.** The daemon's inherited environment is overlaid by the selected env file, then the merged task/service `env`, and finally `debug.extra_env` for debug launches. Env file selection uses service `env_file`, then `[runner].env_file`, then workspace `.env` when present. Relative paths resolve from the workspace. Supported substitutions include `${VAR}`, `${VAR:-fallback}`, and `$ZED_WORKTREE_ROOT` (also `${ZED_WORKTREE_ROOT}`). The daemon inherits its environment at startup. Set variables before starting the daemon if the managed services or Zed bridge need them.
+Set `encoding` to the text encoding of the service's output, for example `"utf-8"` or `"gbk"`. `"auto"` tries UTF-8 first, then GBK on Windows or the preferred locale encoding elsewhere. Logs are stored as UTF-8. The default error filter matches markers such as `ERROR`, `Traceback`, and exception names. Set `error_regex` to replace that filter for the service when using `mode="errors"` or `zed-runner logs --errors`.
+
+**Environment precedence.** `ServiceSpec.env` contains only values explicitly configured in the selected env file, the task's `env` in `tasks.json`, and the service's `env` in `runner.toml`, in increasing precedence. Child processes still inherit the daemon's environment at spawn time. Configured values override it, and `debug.extra_env` takes final precedence in debug mode. Env file selection uses service `env_file`, then `[runner].env_file`, then workspace `.env` when present. Relative paths resolve from the workspace. Substitution can use inherited values and supports `${VAR}`, `${VAR:-fallback}`, and `$ZED_WORKTREE_ROOT` (also `${ZED_WORKTREE_ROOT}`). The daemon inherits its environment at startup. Set variables before starting the daemon if the managed services or Zed bridge need them.
 
 ### Security and daemon settings
 
@@ -199,6 +217,8 @@ Start and restart return `status`, `operation_id`, `run_id`, and `log_tail`. If 
 zed-runner [--state-dir DIR] daemon {start,stop,status}
 zed-runner [--state-dir DIR] doctor [--strict]
 zed-runner snippet [--client {antigravity,codex,claude,zed,generic}] [--local | --executable PATH]
+zed-runner init [--workspace PATH] [--force] [--dry-run]
+zed-runner [--state-dir DIR] watch [--workspace PATH] [--service ID] [--interval SEC] [--tail N] [--once]
 zed-runner [--state-dir DIR] status [--workspace DIR] [SERVICE_ID]
 zed-runner [--state-dir DIR] start [--workspace DIR] SERVICE_ID [--mode {run,debug}] [--wait SEC]
 zed-runner [--state-dir DIR] stop [--workspace DIR] SERVICE_ID [--force]
@@ -211,7 +231,7 @@ zed-runner --version
 - `--workspace` defaults to the current directory. `status` without a service ID shows all services. `start` defaults to run mode. `restart` keeps the current or last run mode when available. `--wait` defaults to 20 seconds.
 - `logs` defaults to the last 100 lines of `current`. `--run` also accepts `previous` or a concrete run ID. `open-log` opens the current run log in Zed.
 - `daemon start` starts or reuses the shared daemon. `daemon stop` shuts it down and stops managed services. `doctor` checks state-directory access, optional Zed paths, and existing daemon health. `doctor --strict` also requires the Zed settings, workspace database, log, and CLI.
-- `snippet` defaults to `generic`. `--local` finds the installed executable, while `--executable` uses the supplied path.
+- `snippet` defaults to `generic`. `--local` generates the command and arguments for the local install. `--executable` resolves the supplied path and emits an empty argument list.
 
 ```text
 zed-runner-mcp [--transport {stdio,streamable-http}] [--host HOST] [--port PORT]

@@ -158,7 +158,7 @@ function snapshotParams(): SnapshotParams {
 }
 
 function acceptSnapshot(data: PanelSnapshot, params = snapshotParams()): void {
-  if (transport.mode === "web" || !params.workspace_path || selectedWorkspace === undefined) {
+  if (transport.mode !== "mcp-app" || !params.workspace_path || selectedWorkspace === undefined) {
     contextPaths = new Set([
       ...(data.context_workspaces ?? []),
       ...(data.workspace_index ?? []).filter((item) => item.in_context)
@@ -176,7 +176,7 @@ function showConnectionError(error: unknown): void {
 }
 
 function updateThemeButton(): void {
-  themeButton.hidden = transport.mode !== "web";
+  themeButton.hidden = transport.themeControlledByHost || location.pathname !== "/ui";
   if (themeButton.hidden) return;
   const dark = webTheme === "dark";
   const label = t(dark ? "lightTheme" : "darkTheme");
@@ -928,7 +928,7 @@ for (const placeholder of Array.from(document.querySelectorAll<HTMLElement>("[da
   if (placeholder.classList.length) placeholder.replaceChildren(icon);
   else placeholder.replaceWith(icon);
 }
-if (transport.mode === "web") {
+if (!transport.themeControlledByHost) {
   webTheme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   setDocumentTheme(webTheme);
   themeButton.addEventListener("click", () => {
@@ -972,9 +972,20 @@ document.addEventListener("visibilitychange", visibilityChanged);
 try {
   await transport.connect({
     onInput(params) {
+      const followsDsh = transport.mode === "dsh";
+      if (followsDsh && params.scope === initialRequest.scope &&
+          params.workspace_path === initialRequest.workspace_path) return;
       initialRequest = params;
       selectedWorkspace = undefined;
       contextPaths.clear();
+      if (followsDsh && connected) {
+        snapshot = undefined;
+        connectionError = undefined;
+        drawer = undefined;
+        const inFlight = refreshTask;
+        if (inFlight) void inFlight.then(() => { if (initialRequest === params) void refresh(); });
+        else void refresh();
+      }
       renderPanel();
     },
     onSnapshot(data) {

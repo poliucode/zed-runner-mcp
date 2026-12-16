@@ -75,6 +75,7 @@ def _cli_parser() -> argparse.ArgumentParser:
 
     daemon = commands.add_parser("daemon", help="Manage the shared daemon")
     daemon.add_argument("action", choices=("start", "stop", "status"))
+    daemon.add_argument("--state-dir", type=Path, default=argparse.SUPPRESS)
     doctor = commands.add_parser("doctor", help="Check local paths and daemon health")
     doctor.add_argument("--strict", action="store_true")
     snippet = commands.add_parser("snippet", help="Print an MCP configuration snippet")

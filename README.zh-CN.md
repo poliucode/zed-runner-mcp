@@ -140,7 +140,10 @@ args = ["zed-runner-mcp"]
 
 ### DSH 和通用 MCP 客户端
 
-在 DeepSeek Harness 中，把下面的条目合并到当前配置档的 `cordis.patch.yml` 顶层补丁列表。[DSH 配置档补丁格式](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/docs/user/guide/mcp-memory.md#bring-another-mcp-server)
+DeepSeek Harness 支持直接接入 MCP 工具与安装原生右侧栏插件（两者共享同一个本机守护进程）：
+
+- **原生右侧栏插件（[`integrations/dsh-zed-runner`](integrations/dsh-zed-runner/README.md)）**：在 DSH 右侧栏 `+` 引导页注册 **Zed Runner / Zed 服务监控** 独立标签页（支持 `Ctrl+Shift+U`），自动跟随当前会话项目、同步浅/深色主题，并支持一键启停、浏览器跳转及直接将报错队列发送给当前 DSH 会话排查。
+- **MCP 工具接入**：把下面的条目合并到当前配置档的 `cordis.patch.yml` 顶层补丁列表。[DSH 配置档补丁格式](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/docs/user/guide/mcp-memory.md#bring-another-mcp-server)
 
 ```yaml
 - insert:

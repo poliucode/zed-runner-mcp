@@ -140,7 +140,10 @@ Add the entry under `context_servers` in Zed's `settings.json`. [Zed MCP configu
 
 ### DSH and generic MCP clients
 
-For DeepSeek Harness, merge this entry into the top-level patch list of the active profile's `cordis.patch.yml`. [DSH profile patch format](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/docs/user/guide/mcp-memory.md#bring-another-mcp-server)
+For DeepSeek Harness, you can connect the MCP tools, install the native right-sidebar plugin, or both:
+
+- **Native right-sidebar plugin ([`integrations/dsh-zed-runner`](integrations/dsh-zed-runner/README.md))**: Adds a dedicated **Zed Runner** tab (`Zed Service Monitor` / `Ctrl+Shift+U`) to DSH's right-sidebar `+` guide with automatic session workspace focus, live theme sync, one-click start/debug/restart/stop controls, and direct Send-to-Chat diagnostics.
+- **MCP tools**: Merge this entry into the top-level patch list of the active profile's `cordis.patch.yml`. [DSH profile patch format](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/docs/user/guide/mcp-memory.md#bring-another-mcp-server)
 
 ```yaml
 - insert:

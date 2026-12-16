@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-zed-runner
+      name: 'dsh-zed-runner'
+      config:
+        autoStartDaemon: true
+        defaultScope: focused

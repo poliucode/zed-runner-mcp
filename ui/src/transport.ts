@@ -28,9 +28,10 @@ interface PanelHandlers {
 }
 
 export interface PanelTransport {
-  readonly mode: "mcp-app" | "web";
+  readonly mode: "mcp-app" | "web" | "dsh";
   readonly canSendToChat: boolean;
   readonly canOpenLinks: boolean;
+  readonly themeControlledByHost: boolean;
   readonly sessionExpired: boolean;
   connect(handlers: PanelHandlers): Promise<void>;
   getSnapshot(params: SnapshotParams): Promise<PanelSnapshot>;
@@ -100,6 +101,7 @@ abstract class RunnerTransport implements PanelTransport {
   abstract readonly mode: PanelTransport["mode"];
   abstract readonly canSendToChat: boolean;
   abstract readonly canOpenLinks: boolean;
+  abstract readonly themeControlledByHost: boolean;
   sessionExpired = false;
 
   constructor(protected readonly t: Translate) {}
@@ -140,6 +142,7 @@ abstract class RunnerTransport implements PanelTransport {
 
 export class McpApp extends RunnerTransport {
   readonly mode = "mcp-app";
+  readonly themeControlledByHost = true;
   canSendToChat = false;
   canOpenLinks = false;
   private readonly app = new App({ name: "Zed Runner", version: "0.2.0" }, {}, { autoResize: false });
@@ -240,20 +243,50 @@ export class McpApp extends RunnerTransport {
 }
 
 export class HttpWeb extends RunnerTransport {
-  readonly mode = "web";
-  readonly canSendToChat = false;
+  readonly mode: "web" | "dsh";
+  readonly canSendToChat: boolean;
+  readonly themeControlledByHost: boolean;
   readonly canOpenLinks = true;
+  private readonly apiBase = location.pathname.startsWith("/dsh-zed-runner/")
+    ? "/dsh-zed-runner/api/" : "/ui/api/";
   private onChange?: () => void;
+  private nextRequestId = 0;
+  private readonly pendingMessages = new Map<string, (result?: Record<string, unknown>) => void>();
+
+  constructor(t: Translate, bridge?: "dsh") {
+    super(t);
+    const embedded = bridge === "dsh" && window.parent !== window;
+    this.mode = embedded ? "dsh" : "web";
+    this.canSendToChat = embedded;
+    this.themeControlledByHost = embedded;
+  }
 
   async connect(handlers: PanelHandlers): Promise<void> {
     this.onChange = handlers.onChange;
     const params = new URLSearchParams(location.search);
     handlers.onInput(snapshotParams(params.get("scope"), params.get("workspace")));
+    if (this.mode !== "dsh") return;
+
+    window.addEventListener("message", (event: MessageEvent<unknown>) => {
+      if (event.origin !== location.origin || event.source !== window.parent) return;
+      const data = record(event.data);
+      if (data?.type === "dsh-zed-runner:context") {
+        if (data.theme === "light" || data.theme === "dark") setDocumentTheme(data.theme);
+        if (typeof data.workspacePath === "string" && data.workspacePath.length > 0) {
+          handlers.onInput({ scope: "focused", workspace_path: data.workspacePath });
+        }
+        handlers.onChange();
+      } else if (data?.type === "dsh-zed-runner:send-message-result" && typeof data.requestId === "string") {
+        this.pendingMessages.get(data.requestId)?.(data);
+      }
+    });
+    window.parent.postMessage({ type: "dsh-zed-runner:ready" }, location.origin);
   }
 
   async getSnapshot(params: SnapshotParams): Promise<PanelSnapshot> {
     const url = new URL(location.href);
     const query = new URLSearchParams({ scope: params.scope });
+    if (url.searchParams.get("bridge") === "dsh") query.set("bridge", "dsh");
     if (params.workspace_path) query.set("workspace", params.workspace_path);
     url.search = query.toString();
     if (url.search !== location.search) history.replaceState(history.state, "", url);
@@ -261,13 +294,13 @@ export class HttpWeb extends RunnerTransport {
   }
 
   protected async request<T>(route: keyof typeof routes, params: object): Promise<T> {
-    const response = await fetch("/ui/api/" + routes[route][1], {
+    const response = await fetch(this.apiBase + routes[route][1], {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json", "X-Zed-Runner-UI": "1" },
       body: JSON.stringify(params),
     });
-    if (response.status === 401) {
+    if (response.status === 401 && this.apiBase === "/ui/api/") {
       this.sessionExpired = true;
       this.onChange?.();
       throw new Error(this.t("sessionExpired"));
@@ -283,6 +316,10 @@ export class HttpWeb extends RunnerTransport {
 
   async openUrl(url: string): Promise<void> {
     this.validateUrl(url);
+    if (this.mode === "dsh") {
+      await this.request("url", { url });
+      return;
+    }
     let tab: Window | null = null;
     try {
       // A noopener window.open returns null even when a tab opens successfully.
@@ -303,12 +340,34 @@ export class HttpWeb extends RunnerTransport {
     await this.request("url", { url });
   }
 
-  async sendToChat(_text: string): Promise<boolean> {
-    return false;
+  async sendToChat(text: string): Promise<boolean> {
+    if (!this.canSendToChat) return false;
+    const requestId = crypto.randomUUID?.() ?? `${performance.timeOrigin}-${++this.nextRequestId}`;
+    return new Promise<boolean>((resolve, reject) => {
+      const complete = (result?: Record<string, unknown>) => {
+        window.clearTimeout(timeout);
+        this.pendingMessages.delete(requestId);
+        if (result?.ok === true) resolve(true);
+        else reject(new Error(typeof result?.error === "string" && result.error || this.t("messageRejected")));
+      };
+      const timeout = window.setTimeout(complete, 15_000);
+      this.pendingMessages.set(requestId, complete);
+      try {
+        window.parent.postMessage({ type: "dsh-zed-runner:send-message", requestId, text }, location.origin);
+      } catch {
+        complete();
+      }
+    });
   }
 }
 
 export function createPanelTransport(t: Translate): PanelTransport {
+  const loopback = /^127(?:\.\d{1,3}){3}$/.test(location.hostname) ||
+    ["localhost", "[::1]"].includes(location.hostname);
+  const loopbackHttp = loopback && (location.protocol === "http:" || location.protocol === "https:");
+  const wantsDsh = new URLSearchParams(location.search).get("bridge") === "dsh";
+  const isDsh = location.pathname.endsWith("/dsh-zed-runner/panel") || (loopbackHttp && wantsDsh);
+  if (isDsh) return new HttpWeb(t, "dsh");
   const isWeb = location.protocol === "http:" && location.pathname === "/ui" &&
     ["127.0.0.1", "localhost"].includes(location.hostname);
   return isWeb ? new HttpWeb(t) : new McpApp(t);

@@ -242,7 +242,11 @@ async def test_doctor_does_not_start_daemon(runner: Any) -> None:
 
 async def test_cli_daemon_and_service_commands(runner: Any) -> None:
     assert "stopped" in await _cli("daemon", "status", expected_code=1)
-    first, second = await asyncio.gather(_cli("daemon", "start"), _cli("daemon", "start"))
+    state_dir = str(runner.state_dir)
+    first, second = await asyncio.gather(
+        _cli("daemon", "start", "--state-dir", state_dir),
+        _cli("--state-dir", state_dir, "daemon", "start"),
+    )
     assert json.loads(first)["pid"] == json.loads(second)["pid"]
     status = json.loads(await _cli("daemon", "status"))
     assert status["pid"] == json.loads(first)["pid"]

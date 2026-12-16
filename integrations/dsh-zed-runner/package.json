@@ -1,0 +1,35 @@
+{
+  "name": "dsh-zed-runner",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "lib/index.js",
+  "license": "MIT",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": ["lib", "cordis.patch.yml", "README.md"],
+  "scripts": {
+    "clean": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync(new URL('./lib/', import.meta.url), { recursive: true, force: true })\"",
+    "build": "pnpm run clean && tsdown",
+    "prepare": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/*.test.ts\"",
+    "verify": "pnpm run typecheck && pnpm run test && pnpm run build && node scripts/verify-bundles.mjs"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "compatibility": {
+      "dshReleases": { "0.3.0-rc.1": "compatible", "0.3.0-rc.2": "compatible" }
+    },
+    "client": { "platform": "web" }
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.0",
+    "@types/react": "^18.3.12",
+    "tsdown": "^0.22.2",
+    "typescript": "^5.8.0"
+  }
+}

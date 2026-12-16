@@ -33,6 +33,9 @@ htmlcov/
 
 /ui/node_modules/
 /ui/dist/
+/integrations/dsh-zed-runner/node_modules/
+/integrations/dsh-zed-runner/*.tgz
+!/integrations/dsh-zed-runner/lib/
 
 # Runtime state & local Zed logs
 .zed-runner/

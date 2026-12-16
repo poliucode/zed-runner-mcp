@@ -10,6 +10,7 @@ import re
 import shutil
 import sys
 import unicodedata
+import webbrowser
 from pathlib import Path
 from textwrap import shorten
 from typing import Any
@@ -19,7 +20,7 @@ from pydantic import TypeAdapter
 from . import __version__
 from .client import DaemonClient, DaemonError, resolve_state_dir
 from .init_project import init_workspace
-from .models import ServiceRuntimeState, ServiceStatus
+from .models import PanelScope, ServiceRuntimeState, ServiceStatus
 from .zed_bridge import detect_zed_paths
 
 _JSON = TypeAdapter(Any)
@@ -86,6 +87,11 @@ def _cli_parser() -> argparse.ArgumentParser:
     init.add_argument("--workspace", type=Path, default=Path.cwd())
     init.add_argument("--force", action="store_true")
     init.add_argument("--dry-run", action="store_true")
+
+    ui = commands.add_parser("ui", help="Open the local dashboard")
+    ui.add_argument("--workspace", type=Path)
+    ui.add_argument("--all", action="store_true")
+    ui.add_argument("--no-open", action="store_true")
 
     watch = commands.add_parser("watch", help="Display workspace services and recent logs")
     watch.add_argument("--workspace", type=Path, default=Path.cwd())
@@ -363,6 +369,20 @@ async def _watch(client: DaemonClient, options: argparse.Namespace) -> int:
             sys.stdout.flush()
 
 
+async def _open_ui(client: DaemonClient, options: argparse.Namespace) -> int:
+    workspace = options.workspace if not options.all else None
+    if not options.all and workspace is None:
+        cwd = Path.cwd()
+        if any((path / ".zed").is_dir() for path in (cwd, *cwd.parents)):
+            workspace = cwd
+    scope: PanelScope = "focused" if workspace is not None else "all"
+    ticket = await client.create_ui_ticket(workspace_path=workspace, scope=scope)
+    _print_json(ticket)
+    if not options.no_open:
+        await asyncio.to_thread(webbrowser.open, ticket.url)
+    return 0
+
+
 async def _run_cli(options: argparse.Namespace, state_dir: Path) -> int:
     client = DaemonClient(state_dir)
     command = options.command
@@ -370,6 +390,8 @@ async def _run_cli(options: argparse.Namespace, state_dir: Path) -> int:
         return await _doctor(state_dir, strict=options.strict)
     if command == "daemon":
         return await _daemon_command(client, options.action)
+    if command == "ui":
+        return await _open_ui(client, options)
     if command == "status":
         _print_json(await client.get_service_status(options.workspace, options.service_id))
         return 0

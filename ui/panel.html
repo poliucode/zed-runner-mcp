@@ -25,6 +25,8 @@
           <span class="port-count"><span data-icon="activity"></span><span id="port-count">— 个端口</span></span>
           <button type="button" id="locale-toggle" class="locale-toggle"
                   title="Switch to English" aria-label="Switch to English">EN</button>
+          <button type="button" id="theme-toggle" class="icon-button"
+                  title="深色主题" aria-label="深色主题" hidden><span data-icon="moon"></span></button>
           <button type="button" id="refresh" class="icon-button refresh"
                   title="刷新状态" aria-label="刷新状态" disabled><span data-icon="refresh"></span></button>
         </div>
@@ -34,7 +36,7 @@
         <div class="field workspace-field">
           <span class="field-icon" data-icon="folder"></span>
           <select id="workspace" aria-label="工作区" data-aria="workspace">
-            <option value="" data-i18n="allWorkspaces">全部工作区</option>
+            <option value="__ALL__" data-i18n="allWorkspaces">全部项目（全局总览）</option>
           </select>
           <span class="select-arrow" data-icon="chevronDown"></span>
         </div>

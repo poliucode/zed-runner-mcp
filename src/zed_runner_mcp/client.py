@@ -21,11 +21,13 @@ from .models import (
     LogReadResult,
     LogSearchMatch,
     OperationRecord,
+    PanelScope,
     PanelSnapshot,
     RunMode,
     ServiceRuntimeState,
     ServiceSpec,
     ServiceStatus,
+    WebUiTicket,
     ZedWorkspaceInfo,
 )
 from .process_manager import OperationResult
@@ -278,6 +280,8 @@ class DaemonClient:
         self,
         *,
         workspace_path: str | Path | None = None,
+        context_paths: list[str | Path] | None = None,
+        scope: PanelScope = "all",
         include_zed: bool = True,
         limit: int = 30,
         strict_allowlist: bool = False,
@@ -287,13 +291,45 @@ class DaemonClient:
             "POST",
             "/panel/snapshot",
             payload={
-                "workspace_path": str(workspace_path) if workspace_path is not None else None,
+                "workspace_path": (
+                    _absolute_path(workspace_path) if workspace_path is not None else None
+                ),
+                "context_paths": [_absolute_path(path) for path in context_paths or []],
+                "scope": scope,
                 "include_zed": include_zed,
                 "limit": limit,
                 "strict_allowlist": strict_allowlist,
             },
         )
         return PanelSnapshot.model_validate(result)
+
+    async def create_ui_ticket(
+        self,
+        *,
+        workspace_path: str | Path | None = None,
+        scope: PanelScope = "focused",
+        read_only: bool = False,
+        strict_allowlist: bool = False,
+        allowed_roots: list[Path] | None = None,
+    ) -> WebUiTicket:
+        """Create a short-lived link for a local browser session."""
+        result = await self._request(
+            "POST",
+            "/ui/ticket",
+            payload={
+                "workspace_path": (
+                    _absolute_path(workspace_path) if workspace_path is not None else None
+                ),
+                "scope": scope,
+                "read_only": read_only,
+                "strict_allowlist": strict_allowlist,
+                "allowed_roots": (
+                    [_absolute_path(path) for path in allowed_roots]
+                    if allowed_roots is not None else None
+                ),
+            },
+        )
+        return WebUiTicket.model_validate(result)
 
     async def list_services(
         self,

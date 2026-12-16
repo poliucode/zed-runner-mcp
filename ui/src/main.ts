@@ -1,14 +1,15 @@
-import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { createIcon, type IconName } from "./icons";
 import { defaultLocale, setDocumentLanguage, translate, type Locale, type MessageKey } from "./i18n";
+import { createPanelTransport, setDocumentTheme, type SnapshotParams } from "./transport";
 import type {
-  LogMode, LogReadResult, PanelSnapshot, PanelWorkspaceSnapshot, ServiceAction,
+  LogMode, PanelSnapshot, PanelWorkspaceBrief, PanelWorkspaceSnapshot, ServiceAction,
   ServiceRuntimeState, ServiceStatus,
 } from "./types";
 import "./styles.css";
 
-const app = new App({ name: "Zed Runner", version: "0.2.0" }, {});
-type HostContext = NonNullable<ReturnType<App["getHostContext"]>>;
+const transport = createPanelTransport(t);
+const sessionWorkspaces = "@session";
+const allWorkspaces = "__ALL__";
 type QuickFilter = "running" | "starting" | "failed" | "stopped";
 
 function byId<T extends HTMLElement>(id: string): T {
@@ -20,6 +21,7 @@ function byId<T extends HTMLElement>(id: string): T {
 const daemonBadge = byId("daemon-status");
 const daemonLabel = byId("daemon-label");
 const localeButton = byId<HTMLButtonElement>("locale-toggle");
+const themeButton = byId<HTMLButtonElement>("theme-toggle");
 const workspaceSelect = byId<HTMLSelectElement>("workspace");
 const serviceSearch = byId<HTMLInputElement>("search");
 const refreshButton = byId<HTMLButtonElement>("refresh");
@@ -74,12 +76,12 @@ let previousLogLines: string[] | undefined;
 let previousLogQuery = "";
 let previousLogMessage = "";
 let snapshot: PanelSnapshot | undefined;
-let workspaceScope: string | undefined;
-let selectedWorkspace = "";
+let initialRequest: SnapshotParams = { scope: "focused" };
+let selectedWorkspace: string | undefined;
+let contextPaths = new Set<string>();
 let quickFilter: QuickFilter | undefined;
 let drawer: LogDrawer | undefined;
-let canOpenLinks = false;
-let canMessage = false;
+let webTheme: "light" | "dark" = "light";
 let connected = false;
 let disposed = false;
 let sending = false;
@@ -148,51 +150,39 @@ function report(error: unknown): void {
   toast(errorText(error), true);
 }
 
-function record(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown> : undefined;
+function snapshotParams(): SnapshotParams {
+  if (selectedWorkspace === undefined) return initialRequest;
+  if (selectedWorkspace === allWorkspaces) return { scope: "all" };
+  if (selectedWorkspace === sessionWorkspaces) return { scope: "focused" };
+  return { scope: "focused", workspace_path: selectedWorkspace };
 }
 
-function resultData(result: unknown): unknown {
-  const response = record(result);
-  const content = Array.isArray(response?.content) ? response.content : [];
-  const texts = content.flatMap((block: unknown) => {
-    const item = record(block);
-    return item?.type === "text" && typeof item.text === "string" ? [item.text] : [];
-  });
-  if (response?.isError) throw new Error(texts.join("\n") || t("requestFailed"));
-  if (response?.structuredContent !== undefined) return response.structuredContent;
-  for (const text of texts) {
-    try {
-      return JSON.parse(text) as unknown;
-    } catch {
-      // Hosts may forward a human-readable summary without structured content.
-    }
+function acceptSnapshot(data: PanelSnapshot, params = snapshotParams()): void {
+  if (transport.mode === "web" || !params.workspace_path || selectedWorkspace === undefined) {
+    contextPaths = new Set([
+      ...(data.context_workspaces ?? []),
+      ...(data.workspace_index ?? []).filter((item) => item.in_context)
+        .map((item) => item.workspace_path),
+    ]);
   }
-}
-
-async function callTool<T>(
-  name: string, args: Record<string, unknown> = {},
-): Promise<T> {
-  const data = resultData(await app.callServerTool({ name, arguments: args }));
-  if (data === undefined) throw new Error(t("missingData", { tool: name }));
-  return data as T;
-}
-
-function acceptSnapshot(data: unknown): boolean {
-  const view = record(data);
-  const daemon = record(view?.daemon);
-  if (typeof daemon?.pid !== "number" || !record(view?.summary) ||
-      !Array.isArray(view?.workspaces)) return false;
-  snapshot = data as PanelSnapshot;
+  snapshot = data;
   connectionError = undefined;
   renderPanel();
-  return true;
 }
 
 function showConnectionError(error: unknown): void {
   connectionError = errorText(error);
   renderPanel();
+}
+
+function updateThemeButton(): void {
+  themeButton.hidden = transport.mode !== "web";
+  if (themeButton.hidden) return;
+  const dark = webTheme === "dark";
+  const label = t(dark ? "lightTheme" : "darkTheme");
+  themeButton.replaceChildren(createIcon(dark ? "sun" : "moon"));
+  themeButton.title = label;
+  themeButton.setAttribute("aria-label", label);
 }
 
 function renderTopBar(): void {
@@ -230,6 +220,7 @@ function localizeChrome(newLocale: Locale): void {
   localeButton.title = t("switchLanguage");
   localeButton.setAttribute("aria-label", t("switchLanguage"));
   localeButton.setAttribute("lang", locale === "zh" ? "en" : "zh-CN");
+  updateThemeButton();
   renderPanel();
 }
 
@@ -285,7 +276,7 @@ function endpointRows(selection: Selection, service: ServiceRuntimeState): HTMLE
     const label = endpoint.label === "Service" ? t("serviceAddress")
       : endpoint.label === "Health" ? t("healthAddress")
       : endpoint.label === "Detected" ? t("detectedAddress") : endpoint.label;
-    const href = button(endpoint.url, () => { void openUrl(endpoint.url).catch(report); },
+    const href = button(endpoint.url, () => { void transport.openUrl(endpoint.url).catch(report); },
       endpoint.live ? "url" : "url is-idle", "globe");
     href.lastElementChild?.classList.add("url-text");
     href.append(createIcon("externalLink", "url-arrow"));
@@ -414,8 +405,116 @@ function updateUptimes(): void {
   }
 }
 
+function workspaceChoices(current: PanelSnapshot): PanelWorkspaceBrief[] {
+  if (current.workspace_index?.length) return current.workspace_index;
+  return current.workspaces.map((ws) => ({
+    workspace_path: ws.workspace_path, name: ws.name,
+    in_context: false,
+    active_count: ws.services.filter((service) => activeStatuses.has(service.status)).length,
+  }));
+}
+
+function renderWorkspacePicker(current: PanelSnapshot, choices: PanelWorkspaceBrief[]): void {
+  const showSession = initialRequest.scope === "focused" || contextPaths.size > 0;
+  const active = choices.reduce((total, item) => total + item.active_count, 0);
+  const groups: [MessageKey, PanelWorkspaceBrief[]][] = [
+    ["sessionGroup", choices.filter((item) => contextPaths.has(item.workspace_path))],
+    ["activeGroup", choices.filter((item) => !contextPaths.has(item.workspace_path) && item.active_count > 0)],
+    ["configuredGroup", choices.filter((item) => !contextPaths.has(item.workspace_path) && item.active_count === 0)],
+  ];
+  const optionsKey = JSON.stringify([locale, showSession, active, groups]);
+  if (optionsKey !== workspaceOptionsKey) {
+    workspaceOptionsKey = optionsKey;
+    const options: (HTMLOptionElement | HTMLOptGroupElement)[] = [];
+    if (showSession) options.push(new Option(t("sessionWorkspaces"), sessionWorkspaces));
+    options.push(new Option(active ? t("allWorkspacesActive", { active }) : t("allWorkspaces"), allWorkspaces));
+    for (const [label, entries] of groups) {
+      if (!entries.length) continue;
+      const group = element("optgroup");
+      group.label = t(label);
+      for (const item of entries) {
+        const text = item.active_count
+          ? item.name + " · " + t("workspaceActive", { active: item.active_count }) : item.name;
+        const option = new Option(text, item.workspace_path);
+        option.title = item.workspace_path;
+        group.append(option);
+      }
+      options.push(group);
+    }
+    workspaceSelect.replaceChildren(...options);
+  }
+
+  let choice = selectedWorkspace;
+  if (choice === undefined) {
+    const requested = initialRequest.workspace_path;
+    choice = initialRequest.scope === "focused" && requested &&
+        choices.some((item) => item.workspace_path === requested)
+      ? requested : current.scope === "focused" && showSession ? sessionWorkspaces : allWorkspaces;
+  }
+  workspaceSelect.value = choice;
+  if (!workspaceSelect.value) {
+    workspaceSelect.value = current.focused_workspace ?? (showSession ? sessionWorkspaces : allWorkspaces);
+  }
+}
+
+function switchWorkspace(choice: string, focusPicker = false): void {
+  selectedWorkspace = choice;
+  closeDrawer(false);
+  renderPanel();
+  if (focusPicker) workspaceSelect.focus();
+  if (refreshTask) void refreshTask.then(refresh);
+  else void refresh();
+}
+
+function workspaceNavigation(current: PanelSnapshot, choices: PanelWorkspaceBrief[]): HTMLButtonElement[] {
+  const controls: HTMLButtonElement[] = [];
+  const override = snapshotParams().workspace_path;
+  const viewingOther = override && contextPaths.size > 0 && !contextPaths.has(override) &&
+    current.workspaces.some((item) => !contextPaths.has(item.workspace_path));
+  if (viewingOther) {
+    controls.push(button(t("returnToSession"), () => switchWorkspace(sessionWorkspaces),
+      "return-to-session", "arrowLeft"));
+  }
+  if (current.scope === "focused" && (current.other_active_workspaces ?? 0) > 0) {
+    const visible = new Set(current.workspaces.map((item) => item.workspace_path));
+    const others = choices.filter((item) => !visible.has(item.workspace_path) && item.active_count > 0);
+    const destination = others.length === 1 ? others[0].workspace_path : allWorkspaces;
+    controls.push(button(t("otherRunning", { active: current.other_active_services ?? 0 }),
+      () => switchWorkspace(destination), "other-running", "radio"));
+  }
+  return controls;
+}
+
+function onboardingCard(workspace: PanelWorkspaceSnapshot, choices: PanelWorkspaceBrief[]): HTMLElement {
+  const card = element("div", "onboarding-card");
+  const details = element("div", "onboarding-details");
+  const path = element("p", "onboarding-path", workspace.workspace_path);
+  const title = element("h3", "", t("unconfiguredTitle", { name: workspace.name }));
+  details.append(title, path);
+  const actions = element("div", "onboarding-actions");
+  if (transport.canSendToChat) {
+    actions.append(button(t("initWithAi"), () => {
+      void initWithAi(workspace.workspace_path).catch(report);
+    }, "ai-button", "sparkles"));
+  }
+  actions.append(button(t("copyInitCommand"), () => {
+    void copyInitCommand(workspace.workspace_path).catch(report);
+  }, "init-command", "copy"));
+  if (choices.length > 1) {
+    actions.append(button(t("switchProject"), () => switchWorkspace(allWorkspaces, true),
+      "switch-project", "layers"));
+  }
+  card.append(createIcon("plusCircle", "onboarding-icon"), details, actions);
+  return card;
+}
+
 function renderPanel(): void {
   renderTopBar();
+  if (transport.sessionExpired) {
+    drawerView.hidden = true;
+    workspacesView.replaceChildren(element("p", "empty", t("sessionExpired")));
+    return;
+  }
   if (!snapshot) {
     const state = connectionError !== undefined ? "unavailable" : "loading";
     const message = element("p", "empty", t(state));
@@ -425,19 +524,8 @@ function renderPanel(): void {
     return;
   }
   const current = snapshot;
-  const choices = current.workspaces.map((ws) => [ws.workspace_path, ws.name]);
-  const optionsKey = JSON.stringify([locale, choices]);
-  if (optionsKey !== workspaceOptionsKey) {
-    workspaceOptionsKey = optionsKey;
-    workspaceSelect.replaceChildren(new Option(t("allWorkspaces"), ""));
-    for (const [path, name] of choices) {
-      const option = new Option(name, path);
-      option.title = path;
-      workspaceSelect.add(option);
-    }
-  }
-  workspaceSelect.value = choices.some(([path]) => path === selectedWorkspace)
-    ? selectedWorkspace : "";
+  const choices = workspaceChoices(current);
+  renderWorkspacePicker(current, choices);
 
   for (const chip of chips) {
     const filter = chip.dataset.filter as QuickFilter;
@@ -448,25 +536,30 @@ function renderPanel(): void {
   }
 
   const query = serviceSearch.value.trim().toLowerCase();
+  const filtered = Boolean(query || quickFilter);
+  const single = current.scope === "focused" && current.workspaces.length === 1;
   const visible = current.workspaces.flatMap((workspace) => {
-    if (workspaceSelect.value && workspace.workspace_path !== workspaceSelect.value) return [];
     const services = workspace.services.filter((service) =>
       (!quickFilter || statusGroups[quickFilter].includes(service.status)) &&
       (!query || [service.spec.label, service.spec.id, workspace.name, workspace.workspace_path,
         ...service.endpoints.map(({ url }) => url)].some((value) => value.toLowerCase().includes(query))),
     );
     const active = workspace.services.filter(({ status }) => statusGroups.running.includes(status)).length;
-    return services.length ? [{ ...workspace, services, total: workspace.services.length, active }] : [];
+    if (!single && !services.length && filtered) return [];
+    return [{ ...workspace, services, total: workspace.services.length, active }];
   });
   const openKey = drawer && serviceKey(drawer.workspacePath, drawer.serviceId);
   const viewKey = JSON.stringify([
-    locale, visible, current.read_only, [...pending], openKey, query, quickFilter, workspaceSelect.value,
+    locale, visible, current.read_only, [...pending], openKey, query, quickFilter, single,
+    choices, [...contextPaths], snapshotParams(), current.scope, current.other_active_workspaces,
+    current.other_active_services, transport.canSendToChat,
   ]);
   if (viewKey !== serviceViewKey) {
     serviceViewKey = viewKey;
+    const navigation = workspaceNavigation(current, choices);
     const fragments = visible.map((workspace) => {
       const section = element("section", "workspace");
-      const header = element("div", "workspace-header");
+      const header = element("div", single ? "workspace-header context-strip" : "workspace-header");
       const identity = element("div", "workspace-identity");
       const name = element("h2", "", workspace.name);
       name.title = workspace.workspace_path;
@@ -479,21 +572,36 @@ function renderPanel(): void {
       const nameAndCounts = element("div", "workspace-title");
       nameAndCounts.append(name, counts);
       identity.append(createIcon("folder", "workspace-icon"), nameAndCounts);
-      header.append(identity, button(t("openZed"), () => { void openInZed(workspace.workspace_path); },
-        "workspace-open", "externalLink"));
+      const actions = element("div", "workspace-header-actions");
+      if (single) actions.append(...navigation);
+      actions.append(button(t("openZed"), () => {
+        void openInZed(workspace.workspace_path);
+      }, "workspace-open", "externalLink"));
+      header.append(identity, actions);
       const grid = element("div", "service-grid");
-      grid.append(...workspace.services.map((service) => serviceCard(workspace, service)));
+      if (workspace.services.length) {
+        grid.append(...workspace.services.map((service) => serviceCard(workspace, service)));
+      } else if (!filtered && !workspace.has_tasks_json && !workspace.has_runner_toml) {
+        section.append(header, onboardingCard(workspace, choices));
+        return section;
+      } else {
+        grid.append(element("p", "empty", t(filtered ? "noMatches" : "noServices")));
+      }
       section.append(header, grid);
       return section;
     });
-    if (fragments.length) {
-      workspacesView.replaceChildren(...fragments);
-    } else {
-      const filtered = Boolean(query || quickFilter || workspaceSelect.value);
+    const content: HTMLElement[] = [...fragments];
+    if (!content.length) {
       const empty = element("p", "empty", t(filtered ? "noMatches" : "noServices"));
       empty.prepend(createIcon(filtered ? "search" : "layers"));
-      workspacesView.replaceChildren(empty);
+      content.push(empty);
     }
+    if (!single && navigation.length) {
+      const actions = element("div", "workspace-header-actions");
+      actions.append(...navigation);
+      content.unshift(actions);
+    }
+    workspacesView.replaceChildren(...content);
   }
 
   updateUptimes();
@@ -501,35 +609,20 @@ function renderPanel(): void {
   renderDrawer();
 }
 
-async function openUrl(url: string): Promise<void> {
-  if (!/^https?:\/\//i.test(url) || !URL.canParse(url)) {
-    throw new Error(t("invalidUrl"));
-  }
-  if (canOpenLinks) {
-    try {
-      const result = await app.openLink({ url });
-      if (!result.isError) return;
-    } catch {
-      // The desktop runner can open the link when the host rejects this request.
-    }
-  }
-  await callTool("app_open_url", { url });
-}
-
 async function openInZed(path: string): Promise<void> {
   try {
-    await callTool("app_open_in_zed", { target_path: path });
+    await transport.openInZed(path);
   } catch (error) {
     report(error);
   }
 }
 
-async function copyUrl(url: string, key: string): Promise<void> {
+async function copyText(text: string): Promise<void> {
   try {
-    await navigator.clipboard.writeText(url);
+    await navigator.clipboard.writeText(text);
   } catch {
     const input = element("textarea", "clipboard-copy");
-    input.value = url;
+    input.value = text;
     const focused = document.activeElement;
     document.body.append(input);
     input.select();
@@ -540,6 +633,20 @@ async function copyUrl(url: string, key: string): Promise<void> {
       if (focused instanceof HTMLElement) focused.focus();
     }
   }
+}
+
+async function copyInitCommand(path: string): Promise<void> {
+  await copyText('zed-runner init --workspace "' + path + '"');
+  toast(t("copiedInitCommand"));
+}
+
+async function initWithAi(path: string): Promise<void> {
+  const text = t("initPrompt", { path });
+  if (await transport.sendToChat(text)) toast(t("sentInitPrompt"));
+}
+
+async function copyUrl(url: string, key: string): Promise<void> {
+  await copyText(url);
   if (disposed) return;
   const updateCopyButton = (confirmed: boolean) => {
     const controls = Array.from(workspacesView.querySelectorAll<HTMLButtonElement>("[data-copy-key]"));
@@ -555,7 +662,7 @@ async function copyUrl(url: string, key: string): Promise<void> {
   toast(t("urlCopied"));
 }
 
-function serviceArguments(selection: Selection): Record<string, string> {
+function serviceArguments(selection: Selection) {
   return { workspace_path: selection.workspacePath, service_id: selection.serviceId };
 }
 
@@ -566,9 +673,7 @@ async function serviceAction(selection: Selection, action: ServiceAction): Promi
   renderPanel();
   schedulePoll();
   try {
-    const result = await callTool<{ status: ServiceStatus }>(
-      "app_service_action", { ...serviceArguments(selection), action },
-    );
+    const result = await transport.serviceAction({ ...serviceArguments(selection), action });
     if (result.status === "failed") toast(t("serviceFailed", { label: selection.label }), true);
   } catch (error) {
     report(error);
@@ -603,11 +708,12 @@ function openDrawer(selection: Selection, mode: LogMode): void {
   schedulePoll();
 }
 
-function closeDrawer(): void {
+function closeDrawer(restoreFocus = true): void {
   if (!drawer) return;
   const key = serviceKey(drawer.workspacePath, drawer.serviceId);
   drawer = undefined;
   renderPanel();
+  if (!restoreFocus) return;
   const cards = Array.from(workspacesView.querySelectorAll<HTMLElement>("[data-service-key]"));
   const card = cards.find((item) => item.dataset.serviceKey === key);
   (card?.querySelector<HTMLButtonElement>(".logs-button") ?? serviceSearch).focus();
@@ -641,11 +747,14 @@ function renderLogLine(text: string, pattern: RegExp | undefined): HTMLElement {
 }
 
 function renderDrawer(): void {
-  drawerView.hidden = !drawer;
-  chatButton.hidden = !canMessage;
+  drawerView.hidden = !drawer || transport.sessionExpired;
+  if (!drawer || transport.sessionExpired) return;
+  const canSend = transport.canSendToChat;
+  chatButton.hidden = false;
   chatButton.disabled = sending;
-  buttonContent(chatButton, t(sending ? "sending" : "sendErrors"), "sparkles");
-  if (!drawer) return;
+  const label = canSend ? (sending ? "sending" : "sendErrors")
+    : (sending ? "readingLogs" : "copyErrors");
+  buttonContent(chatButton, t(label), canSend ? "sparkles" : "copy");
   const service = selectedService(drawer);
   const run = service?.current_run ?? service?.last_run;
   logTitle.textContent = drawer.label;
@@ -684,11 +793,12 @@ function renderDrawer(): void {
 
 async function readDrawer(): Promise<void> {
   const target = drawer;
-  if (!target || target.loading || !connected || document.hidden || disposed) return;
+  if (!target || target.loading || !connected || document.hidden || disposed ||
+      transport.sessionExpired) return;
   target.loading = true;
   renderDrawer();
   try {
-    const page = await callTool<LogReadResult>("app_read_logs", {
+    const page = await transport.readLogs({
       ...serviceArguments(target), run_id: target.runId ?? "current",
       cursor: target.cursor, mode: target.mode,
     });
@@ -718,7 +828,7 @@ function setLogMode(mode: LogMode): void {
 }
 
 async function sendErrors(): Promise<void> {
-  if (!drawer || !canMessage || sending) return;
+  if (!drawer || sending) return;
   const service = selectedService(drawer);
   const run = service?.current_run ?? service?.last_run;
   const args = { ...serviceArguments(drawer), run_id: run?.run_id ?? drawer.runId ?? "current" };
@@ -731,11 +841,11 @@ async function sendErrors(): Promise<void> {
   sending = true;
   renderDrawer();
   try {
-    let logs = await callTool<LogReadResult>("app_read_logs", { ...args, mode: "errors", tail_lines: 80 });
+    let logs = await transport.readLogs({ ...args, mode: "errors", tail_lines: 80 });
     if (!logs.text.trim()) {
-      logs = await callTool<LogReadResult>("app_read_logs", { ...args, mode: "raw", tail_lines: 60 });
+      logs = await transport.readLogs({ ...args, mode: "raw", tail_lines: 60 });
     }
-    if (disposed || !canMessage) return;
+    if (disposed) return;
     const ports = service?.listening_ports.map(describePort).join(", ");
     const urls = service?.endpoints.map((endpoint) => endpoint.url).join(", ");
     const text = [
@@ -752,9 +862,12 @@ async function sendErrors(): Promise<void> {
       prompt("promptLogs"),
       ...(logs.text.trim() ? logs.text.split("\n").map((line) => "    " + line) : ["    " + prompt("emptyLogs")]),
     ].join("\n");
-    const result = await app.sendMessage({ role: "user", content: [{ type: "text", text }] });
-    if (result.isError) throw new Error(t("messageRejected"));
-    toast(t("sent"));
+    if (await transport.sendToChat(text)) {
+      toast(t("sent"));
+    } else {
+      await copyText(text);
+      toast(t("copiedErrors"));
+    }
   } catch (error) {
     report(error);
   } finally {
@@ -763,28 +876,9 @@ async function sendErrors(): Promise<void> {
   }
 }
 
-function applyHostContext(ctx?: HostContext): void {
-  if (ctx?.theme) {
-    applyDocumentTheme(ctx.theme);
-    document.documentElement.classList.toggle("dark", ctx.theme === "dark");
-    document.documentElement.classList.toggle("light", ctx.theme === "light");
-  }
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  const insets = ctx?.safeAreaInsets;
-  if (insets) {
-    for (const side of ["top", "right", "bottom", "left"] as const) {
-      document.documentElement.style.setProperty("--safe-" + side, Math.max(0, insets[side] ?? 0) + "px");
-    }
-  }
-  const capabilities = app.getHostCapabilities();
-  canOpenLinks = Boolean(capabilities?.openLinks);
-  canMessage = Boolean(capabilities?.message);
-  renderDrawer();
-}
-
 function schedulePoll(): void {
   window.clearTimeout(timer);
-  if (!connected || document.hidden || disposed) return;
+  if (!connected || document.hidden || disposed || transport.sessionExpired) return;
   const transitioning = snapshot?.workspaces.some((workspace) => workspace.services.some(
     (service) => service.status === "starting" || service.status === "stopping",
   ));
@@ -800,12 +894,19 @@ function refresh(): Promise<void> {
   window.clearTimeout(timer);
   refreshing = true;
   renderTopBar();
+  const params = snapshotParams();
+  const selection = selectedWorkspace;
+  const opening = initialRequest;
   refreshTask = (async () => {
     try {
-      const data = await callTool("app_panel_snapshot", workspaceScope ? { workspace_path: workspaceScope } : {});
-      if (!disposed && !acceptSnapshot(data)) throw new Error(t("invalidSnapshot"));
+      const data = await transport.getSnapshot(params);
+      if (!disposed && selection === selectedWorkspace && opening === initialRequest) {
+        acceptSnapshot(data, params);
+      }
     } catch (error) {
-      if (!disposed) showConnectionError(error);
+      if (!disposed && selection === selectedWorkspace && opening === initialRequest) {
+        showConnectionError(error);
+      }
     }
     await readDrawer();
   })().finally(() => {
@@ -827,16 +928,22 @@ for (const placeholder of Array.from(document.querySelectorAll<HTMLElement>("[da
   if (placeholder.classList.length) placeholder.replaceChildren(icon);
   else placeholder.replaceWith(icon);
 }
+if (transport.mode === "web") {
+  webTheme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  setDocumentTheme(webTheme);
+  themeButton.addEventListener("click", () => {
+    webTheme = webTheme === "dark" ? "light" : "dark";
+    setDocumentTheme(webTheme);
+    updateThemeButton();
+  });
+}
 localizeChrome(defaultLocale);
 localeButton.addEventListener("click", () => {
   toastView.hidden = true;
   localizeChrome(locale === "zh" ? "en" : "zh");
 });
 refreshButton.addEventListener("click", () => { void refresh(); });
-workspaceSelect.addEventListener("change", () => {
-  selectedWorkspace = workspaceSelect.value;
-  renderPanel();
-});
+workspaceSelect.addEventListener("change", () => switchWorkspace(workspaceSelect.value));
 serviceSearch.addEventListener("input", renderPanel);
 for (const chip of chips) {
   chip.addEventListener("click", () => {
@@ -845,7 +952,7 @@ for (const chip of chips) {
     renderPanel();
   });
 }
-byId("close-logs").addEventListener("click", closeDrawer);
+byId("close-logs").addEventListener("click", () => closeDrawer());
 expandButton.addEventListener("click", () => {
   logExpanded = !logExpanded;
   renderDrawer();
@@ -862,38 +969,35 @@ openLogButton.addEventListener("click", () => {
 chatButton.addEventListener("click", () => { void sendErrors(); });
 document.addEventListener("visibilitychange", visibilityChanged);
 
-app.ontoolinput = ({ arguments: args }) => {
-  if (typeof args?.workspace_path === "string" && args.workspace_path) {
-    workspaceScope = args.workspace_path;
-    selectedWorkspace = workspaceScope;
-    renderPanel();
-  }
-};
-app.ontoolresult = (result) => {
-  if (disposed) return;
-  try {
-    acceptSnapshot(resultData(result));
-  } catch (error) {
-    showConnectionError(error);
-  }
-};
-app.onhostcontextchanged = (ctx) => { applyHostContext(ctx); };
-app.onteardown = async () => {
-  disposed = true;
-  window.clearTimeout(timer);
-  window.clearTimeout(toastTimer);
-  for (const timeout of copied.values()) window.clearTimeout(timeout);
-  copied.clear();
-  document.removeEventListener("visibilitychange", visibilityChanged);
-  return {};
-};
-
 try {
-  await app.connect();
+  await transport.connect({
+    onInput(params) {
+      initialRequest = params;
+      selectedWorkspace = undefined;
+      contextPaths.clear();
+      renderPanel();
+    },
+    onSnapshot(data) {
+      if (!disposed) acceptSnapshot(data);
+    },
+    onChange() {
+      if (!disposed) renderPanel();
+    },
+    onError(error) {
+      if (!disposed) showConnectionError(error);
+    },
+    onTeardown() {
+      disposed = true;
+      window.clearTimeout(timer);
+      window.clearTimeout(toastTimer);
+      for (const timeout of copied.values()) window.clearTimeout(timeout);
+      copied.clear();
+      document.removeEventListener("visibilitychange", visibilityChanged);
+    },
+  });
   if (!disposed) {
     connected = true;
     renderTopBar();
-    applyHostContext(app.getHostContext());
     if (!snapshot) await refresh();
     else schedulePoll();
   }

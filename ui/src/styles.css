@@ -36,6 +36,7 @@
 
 :root.light { color-scheme: light; }
 :root.dark { color-scheme: dark; }
+:root[data-host-context] { --safe-top: 0px; }
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -49,6 +50,8 @@ h1, h2, h3, p, ul { margin: 0; }
   padding: 0 calc(16px + var(--safe-right, 0px))
     calc(16px + var(--safe-bottom, 0px)) calc(16px + var(--safe-left, 0px));
 }
+
+:root[data-transport="mcp-app"] .panel { min-height: 0; }
 
 .icon {
   display: block;
@@ -277,6 +280,71 @@ h1 { font-size: 16px; line-height: 1.2; font-weight: 735; letter-spacing: -.035e
 .workspace-title h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .workspace-counts { flex-wrap: wrap; gap: 3px; }
 .workspace-open { flex: none; min-height: 26px; color: var(--secondary); white-space: nowrap; }
+
+.context-strip {
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-bottom: 8px;
+  padding: 4px 0 7px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.workspace-header-actions, .onboarding-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+
+.workspace-header-actions { min-width: 0; }
+.workspace-header-actions > button { min-height: 25px; }
+
+.other-running {
+  padding: 2px 7px;
+  border-color: color-mix(in srgb, var(--green-line) 29%, transparent);
+  border-radius: 999px;
+  color: var(--green);
+  background: var(--green-bg);
+}
+
+.other-running:enabled:hover {
+  background: color-mix(in srgb, var(--green-bg) 88%, var(--green-line));
+}
+
+.return-to-session { color: var(--link); }
+
+.onboarding-card {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  gap: 9px 11px;
+  align-items: center;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.onboarding-icon {
+  box-sizing: content-box;
+  width: 16px;
+  height: 16px;
+  padding: 8px;
+  border-radius: 8px;
+  color: var(--brand);
+  background: var(--brand-bg);
+}
+
+.onboarding-details h3 { font-size: 13px; }
+.onboarding-path {
+  margin-top: 3px;
+  color: var(--muted);
+  font: 11px/1.4 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.onboarding-actions { grid-column: 2; }
+.init-command { border-color: var(--line); background: var(--field); }
+.switch-project { color: var(--secondary); }
 
 .badge {
   display: inline-flex;
@@ -577,6 +645,7 @@ h1 { font-size: 16px; line-height: 1.2; font-weight: 735; letter-spacing: -.035e
   .log-modes { grid-column: 1 / -1; grid-row: 2; justify-self: start; }
   .drawer-tools { grid-column: 2; grid-row: 1; }
   .drawer-tools button > span { display: none; }
+  .onboarding-actions { grid-column: 1 / -1; }
 }
 
 @media (max-width: 339px) {

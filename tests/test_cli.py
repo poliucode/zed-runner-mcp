@@ -13,6 +13,7 @@ import pytest
 from zed_runner_mcp import cli, client, server
 from zed_runner_mcp.cli import main_cli, main_mcp
 from zed_runner_mcp.client import DaemonClient
+from zed_runner_mcp.models import WebUiTicket
 
 
 async def _cli(*args: str, expected_code: int = 0, cwd: Path | None = None) -> str:
@@ -325,3 +326,43 @@ def test_main_mcp_passes_transport_options(
     instance.run.reset_mock()
     assert main_mcp(["--transport", "stdio"]) == 0
     instance.run.assert_called_once_with(transport="stdio")
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_scope", "opens"),
+    [("explicit", "focused", True), ("ancestor", "focused", False), ("fresh", "all", True),
+     ("all", "all", False)],
+)
+def test_cli_ui_ticket_options_and_browser(
+    mode: str, expected_scope: str, opens: bool, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+) -> None:
+    project = tmp_path / "project"
+    (project / ".zed").mkdir(parents=True)
+    subdir = project / "src"
+    subdir.mkdir()
+    monkeypatch.chdir(subdir if mode in {"all", "ancestor"} else tmp_path)
+    options = ["ui"]
+    if mode in {"explicit", "all"}:
+        options += ["--workspace", str(project)]
+    if mode == "all":
+        options.append("--all")
+    if not opens:
+        options.append("--no-open")
+
+    ticket = WebUiTicket(
+        ticket="sample", url="http://127.0.0.1:1234/ui/auth?ticket=sample",
+        ui_url="http://127.0.0.1:1234/ui", scope=expected_scope,
+    )
+    create_ticket = AsyncMock(return_value=ticket)
+    monkeypatch.setattr(DaemonClient, "create_ui_ticket", create_ticket)
+    browser = Mock(return_value=True)
+    monkeypatch.setattr(cli.webbrowser, "open", browser)
+    assert main_cli(options) == 0
+    workspace = {"explicit": project, "ancestor": subdir}.get(mode)
+    create_ticket.assert_awaited_once_with(workspace_path=workspace, scope=expected_scope)
+    assert json.loads(capsys.readouterr().out) == ticket.model_dump(mode="json")
+    if opens:
+        browser.assert_called_once_with(ticket.url)
+    else:
+        browser.assert_not_called()

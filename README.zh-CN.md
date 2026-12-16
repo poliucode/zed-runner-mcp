@@ -61,12 +61,13 @@ zed-runner watch --workspace /path/to/workspace
 
 可在 Zed 底部终端或任意终端运行 `watch`。面板显示服务状态、运行模式、PID、端口、调用方和最近的错误，并展示一个服务的近期日志。`--service ID` 选择要查看日志的服务，状态表仍显示全部服务。默认选择第一个有当前运行记录的服务，若都没有则选择第一个服务。交互式终端下使用备用屏幕并按当前终端高度自动调整默认日志行数（`--once` 或非 TTY 下默认 20 行）。可用 `--interval SEC` 指定大于 0 的有限刷新间隔，用 `--tail N` 指定非负日志行数，或用 `--once` 查看一次快照。按 Ctrl+C 退出。
 
-### Antigravity 右侧交互面板（MCP App）
+### 跨客户端交互面板（Antigravity MCP App + 本地 Web 控制台）
 
-`zed-runner-mcp` 内置单文件 [SEP-1865 MCP App](https://github.com/modelcontextprotocol/ext-apps) 面板（`ui://zed-runner/panel.html`，通过 `open_runner_panel` 注册为 Antigravity 右侧 `aux_pane` 的 `+` 标签页入口与左侧 `global` 入口）：
+`zed-runner-mcp` 将同一套中文/双语面板同时提供给 **Antigravity MCP App**（`ui://zed-runner/panel.html`，支持右侧 `aux_pane` 与左侧 `global` 入口）以及 **守护进程内置本地 Web 服务**（`/ui`，可直接用于 **Codex**、**DeepSeek Harness** 右侧内置浏览器、Claude Code、Zed 与系统浏览器）：
 
-- 展示多工作区服务状态统计（`Ready / Running`、`Starting`、`Failed`、`Stopped`）、PID、运行时长、进程树实时监听端口徽章（`LIVE` / `DEBUG`）与可点击的完整服务链接（默认采用 `http://localhost:<port><base_path>`）。
-- 支持一键即时触发 `Start`、`Debug`、`Restart`、`Stop` 操作，底部自带可折叠的 `Raw` / `Errors` 日志抽屉、`Open in Zed` 以及**发送报错给对话 AI 排查**按钮。
+- **按当前会话项目聚焦**：默认通过显式 `workspace_path`、MCP `roots/list`、会话粘性记忆或进程工作目录（支持子目录向上回溯及父目录子树收敛）只聚焦当前会话项目，并在存在其他后台运行项目时展示紧凑的「其他项目运行中」切换徽章；对尚未配置的项目显示一键初始化引导卡片。
+- **实时状态、端口与一键操控**：展示 `运行中 / 就绪`、`启动中`、`异常`、`已停止` 统计、PID 与运行时长、进程树递归监听端口徽章（`监听中` / `调试`）、完整可点击服务链接（默认采用 `http://localhost:<port><base_path>`）、一键即时 `启动`/`调试`/`重启`/`停止` 以及可展开的报错高亮日志抽屉，支持 **发给 AI 排查**（Antigravity）或 **复制 AI 排查上下文**（Web / Codex / DSH）。
+- **回环安全认证与可选固定端口**：`zed-runner ui` 与 `open_runner_panel` 生成 60 秒单次有效的 `/ui/auth?ticket=...` 链接，兑换 `HttpOnly` 会话 Cookie 并校验回环 `Host`、`Origin` 与 `X-Zed-Runner-UI` 防 CSRF 请求头，完整继承 `--read-only` 与 `--allowed-roots` 限制。可通过 `ZED_RUNNER_PORT` 指定首选固定端口（被占用时自动回退随机空闲端口）。
 - 打包产物已预编译到 `src/zed_runner_mcp/assets/panel.html`，Python 安装零 Node.js 运行时依赖。如需自定义前端，可在 `ui/` 下运行 `npm install && npm run build`（或通过 `ZED_RUNNER_APP_HTML` 指定开发中的 HTML 文件）。
 
 ## 客户端配置
@@ -192,6 +193,7 @@ zed-runner-mcp --transport streamable-http --host 127.0.0.1 --port 8765
 | `--strict-allowlist` | 可由代理控制的服务及其依赖都必须在 TOML 中显式声明 `allow_agent_control = true`。也可用 `[runner].strict_allowlist = true` 为单个工作区启用该策略。 |
 | `--state-dir DIR` / `ZED_RUNNER_HOME` | 优先级为显式参数、环境变量、平台默认值。默认使用 Windows 的 Local AppData、macOS 的 `~/Library/Application Support` 或 Linux 的 `$XDG_STATE_HOME`（回退到 `~/.local/state`）下的 `zed-runner-mcp` 子目录。 |
 | `ZED_RUNNER_IDLE_TIMEOUT` | 守护进程空闲超时，单位为秒，默认 `1800`。无活动服务且无处理中请求时，可在超时后退出。设为 `0` 可禁用空闲退出。 |
+| `ZED_RUNNER_PORT` | 可选的守护进程与 `/ui` Web 面板首选固定端口（仅绑定 `127.0.0.1`，若端口已被占用则自动回退随机空闲端口）。 |
 | `ZED_CONFIG_DIR` / `ZED_DATA_DIR` / `ZED_LOG_FILE` / `ZED_CLI_PATH` | 可覆盖 Zed 设置目录、数据目录、应用日志和 CLI 路径。 |
 
 本机使用时，让 MCP HTTP 监听器绑定回环地址。Bearer 认证保护的是内部守护进程接口。工作区限制由 MCP 适配器实施，服务命令和钩子以守护进程所属用户的权限运行，因此请使用受信任的工作区。日志读取默认按常见格式遮蔽凭据，磁盘日志和可选的 `.zed/logs/` 镜像可能包含敏感内容。
@@ -216,7 +218,7 @@ zed-runner-mcp --transport streamable-http --host 127.0.0.1 --port 8765
 | `inspect_zed_config` | — | 检查 Zed 的上下文服务器和代理服务器配置，凭据字段会被遮蔽。 |
 | `open_in_zed` | `target_path`, `line=null` | 在 Zed 中打开目录或文件，打开文件时可指定行号。 |
 | `daemon_health` | — | 查看守护进程状态和活动服务数量，必要时自动启动守护进程。 |
-| `open_runner_panel` | `workspace_path=null` | 打开交互式 MCP App 服务管理面板（`ui://zed-runner/panel.html`，支持 Antigravity `aux_pane` 与 `global` 入口）。面板内部 `app_*` 工具标记了 `visibility: ["app"]`。 |
+| `open_runner_panel` | `workspace_path=null`, `scope="focused"`, `open_browser=false` | 打开按当前会话聚焦的交互式服务管理面板（支持 Antigravity `aux_pane`/`global` 视图与一次性本地 Web 链接；设 `open_browser=true` 可直接用浏览器打开）。内部 `app_*` 工具标记了 `visibility: ["app"]`。 |
 
 启动和重启会返回 `status`、`operation_id`、`run_id` 和 `log_tail`。如果 `status="starting"`，用 `get_operation` 轮询，直到操作进入 `succeeded`、`failed` 或 `timeout`。增量读取日志时，将返回的 `next_cursor` 作为下次请求的 `cursor`，并使用同一个具体 `run_id`。首次读取可用 `"current"` 或 `"previous"` 选择运行记录，也可直接指定仍保留的运行 ID。
 
@@ -227,6 +229,7 @@ zed-runner [--state-dir DIR] daemon {start,stop,status}
 zed-runner [--state-dir DIR] doctor [--strict]
 zed-runner snippet [--client {antigravity,codex,claude,zed,generic}] [--local | --executable PATH]
 zed-runner init [--workspace PATH] [--force] [--dry-run]
+zed-runner [--state-dir DIR] ui [--workspace PATH] [--all] [--no-open]
 zed-runner [--state-dir DIR] watch [--workspace PATH] [--service ID] [--interval SEC] [--tail N] [--once]
 zed-runner [--state-dir DIR] status [--workspace DIR] [SERVICE_ID]
 zed-runner [--state-dir DIR] start [--workspace DIR] SERVICE_ID [--mode {run,debug}] [--wait SEC]

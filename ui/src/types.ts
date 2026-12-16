@@ -1,5 +1,6 @@
 export type ServiceStatus = "ready" | "running" | "starting" | "stopping" | "failed" | "stopped";
 export type RunMode = "run" | "debug";
+export type PanelScope = "focused" | "all";
 export type LogMode = "raw" | "errors";
 export type ServiceAction = "start" | "debug" | "restart" | "stop";
 
@@ -52,7 +53,16 @@ export interface ServiceRuntimeState {
 export interface PanelWorkspaceSnapshot {
   workspace_path: string;
   name: string;
+  has_tasks_json?: boolean;
+  has_runner_toml?: boolean;
   services: ServiceRuntimeState[];
+}
+
+export interface PanelWorkspaceBrief {
+  workspace_path: string;
+  name: string;
+  in_context: boolean;
+  active_count: number;
 }
 
 export interface PanelSnapshot {
@@ -66,6 +76,12 @@ export interface PanelSnapshot {
   };
   workspaces: PanelWorkspaceSnapshot[];
   read_only: boolean;
+  scope?: PanelScope;
+  focused_workspace?: string | null;
+  context_workspaces?: string[];
+  workspace_index?: PanelWorkspaceBrief[];
+  other_active_workspaces?: number;
+  other_active_services?: number;
 }
 
 export interface LogReadResult {

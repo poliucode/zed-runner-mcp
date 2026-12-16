@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 Port = Annotated[int, Field(ge=1, le=65535)]
 Source = Literal["tasks_json", "runner_toml", "merged"]
 RunMode = Literal["run", "debug"]
+PanelScope = Literal["focused", "all"]
 OperationStatus = Literal["pending", "running", "succeeded", "failed", "timeout"]
 
 
@@ -243,12 +244,60 @@ class PanelWorkspaceSnapshot(BaseModel):
     services: list[ServiceRuntimeState] = Field(default_factory=list)
 
 
+class PanelWorkspaceBrief(BaseModel):
+    workspace_path: str
+    name: str
+    channel: str = "runner"
+    has_tasks_json: bool = False
+    has_runner_toml: bool = False
+    in_context: bool = False
+    active_count: int = 0
+    running_count: int = 0
+    failed_count: int = 0
+    total_count: int | None = None
+
+
 class PanelSnapshot(BaseModel):
     daemon: DaemonStatus
     generated_at: str
     summary: PanelSummary
     workspaces: list[PanelWorkspaceSnapshot] = Field(default_factory=list)
     read_only: bool = False
+    scope: PanelScope = "all"
+    focused_workspace: str | None = None
+    context_workspaces: list[str] = Field(default_factory=list)
+    workspace_index: list[PanelWorkspaceBrief] = Field(default_factory=list)
+    other_active_workspaces: int = 0
+    other_active_services: int = 0
+
+    def with_workspaces(
+        self, workspaces: list[PanelWorkspaceSnapshot], workspace_index: list[PanelWorkspaceBrief]
+    ) -> "PanelSnapshot":
+        included = {workspace.workspace_path for workspace in workspaces}
+        other_active = [
+            brief.active_count for brief in workspace_index
+            if brief.workspace_path not in included and brief.active_count
+        ]
+        return self.model_copy(update={
+            "workspaces": workspaces,
+            "workspace_index": workspace_index,
+            "summary": PanelSummary.from_workspaces(workspaces),
+            "focused_workspace": (
+                workspaces[0].workspace_path if self.scope == "focused" and len(workspaces) == 1
+                else None
+            ),
+            "other_active_workspaces": len(other_active),
+            "other_active_services": sum(other_active),
+        })
+
+
+class WebUiTicket(BaseModel):
+    ticket: str
+    url: str
+    ui_url: str
+    expires_in_sec: int = 60
+    workspace_path: str | None = None
+    scope: PanelScope = "focused"
 
 
 class AuditEvent(BaseModel):

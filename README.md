@@ -61,12 +61,13 @@ zed-runner watch --workspace /path/to/workspace
 
 Run `watch` in Zed's bottom terminal or any terminal. The dashboard shows service status, mode, PID, ports, caller, and the last error, plus a recent log tail. `--service ID` selects the log tail while the table still shows all services. By default the dashboard tails the first service with a current run, or the first service if none has one. It uses the alternate screen buffer and sizes the default log tail to fit interactive terminal height (defaulting to 20 lines for `--once` or non-TTY output). Use `--interval SEC` (positive and finite), `--tail N` (nonnegative), or `--once` for a single snapshot. Press Ctrl+C to exit.
 
-### Interactive Antigravity panel (MCP App)
+### Interactive panel (Antigravity MCP App + Cross-Client Web UI)
 
-`zed-runner-mcp` bundles a self-contained [SEP-1865 MCP App](https://github.com/modelcontextprotocol/ext-apps) dashboard served from `ui://zed-runner/panel.html` (`open_runner_panel`, registered for Antigravity's `aux_pane` right-side `+` tab menu and `global` sidebar):
+`zed-runner-mcp` bundles a single self-contained [SEP-1865 MCP App](https://github.com/modelcontextprotocol/ext-apps) and local Web dashboard served both via `ui://zed-runner/panel.html` (Antigravity `aux_pane` right-side `+` menu and `global` sidebar) and directly from the shared loopback daemon (`/ui`) for Codex, DeepSeek Harness (`ui-sidebar-browser`), Claude Code, Zed, and desktop browsers:
 
-- Displays cross-workspace service counts (`Ready / Running`, `Starting`, `Failed`, `Stopped`), PIDs, uptimes, live listening port badges (`LIVE` / `DEBUG`), and clickable full service URLs (defaulting to `http://localhost:<port><base_path>`).
-- Supports immediate one-click `Start`, `Debug`, `Restart`, and `Stop` actions where permitted, plus a collapsible `Raw` / `Errors` log drawer with `Open in Zed` and capability-gated **Send Errors to Chat**.
+- **Session-focused by default**: `open_runner_panel` resolves the active session workspace (explicit `workspace_path`, MCP `roots/list`, session-sticky tool workspace, or process `cwd` with ancestor/subtree matching) so the sidebar displays only the current project instead of every workspace on disk, while surfacing a compact badge when services are running in other projects. Unconfigured projects show quick setup actions.
+- **Live telemetry & one-click control**: Displays `Ready / Running`, `Starting`, `Failed`, and `Stopped` KPIs, PIDs, uptimes, recursive process-tree listening port badges (`LIVE` / `DEBUG`), clickable full service URLs (defaulting to `http://localhost:<port><base_path>`), immediate `Start` / `Debug` / `Restart` / `Stop` controls where permitted, and a collapsible `Raw` / `Errors` log drawer with **Send Errors to Chat** (or one-click **Copy AI Diagnostics** in Web mode).
+- **Secure loopback Web auth**: `zed-runner ui` and `open_runner_panel` mint short-lived 60-second single-use tickets (`/ui/auth?ticket=...`) exchanged for an `HttpOnly`, `SameSite=Lax` `/ui` session cookie, with `Host`, `Origin`, and `X-Zed-Runner-UI` CSRF checks and `read_only` / `allowed_roots` propagation. Set `ZED_RUNNER_PORT` if you want a preferred loopback port (falling back cleanly to an ephemeral port when busy).
 - Pre-built HTML lives in `src/zed_runner_mcp/assets/panel.html`, so Python installs require no Node.js runtime. To customize the frontend, build under `ui/` with `npm install && npm run build` (or point `ZED_RUNNER_APP_HTML` at a local file during iteration).
 
 ## Client setup
@@ -192,6 +193,7 @@ Set `encoding` to the text encoding of the service's output, for example `"utf-8
 | `--strict-allowlist` | Requires explicit `allow_agent_control = true` on each agent-controllable TOML service, including dependencies. `[runner].strict_allowlist = true` enables the same policy for that workspace. |
 | `--state-dir DIR` / `ZED_RUNNER_HOME` | Explicit flag > environment override > platform default. The default is the `zed-runner-mcp` subdirectory in Windows Local AppData, macOS `~/Library/Application Support`, or Linux `$XDG_STATE_HOME` (fallback `~/.local/state`). |
 | `ZED_RUNNER_IDLE_TIMEOUT` | Daemon idle timeout in seconds, default `1800`. The daemon exits when idle with no active services or in-flight requests. Set `0` to disable idle shutdown. |
+| `ZED_RUNNER_PORT` | Optional preferred loopback port for the shared daemon and `/ui` Web dashboard (falls back cleanly to an ephemeral port if occupied). |
 | `ZED_CONFIG_DIR` / `ZED_DATA_DIR` / `ZED_LOG_FILE` / `ZED_CLI_PATH` | Optional overrides for Zed's settings directory, data directory, application log, and CLI. |
 
 Keep the MCP HTTP listener on loopback for local use. Bearer authentication protects the internal daemon interface. Workspace controls apply to the MCP adapter, and service commands and hooks run with the daemon user's permissions. Use trusted workspaces. Log reads redact common patterns by default, and on-disk logs and optional `.zed/logs/` mirrors can contain sensitive output.
@@ -216,7 +218,7 @@ Parameters without defaults are required. The service launch modes are `"run"` a
 | `inspect_zed_config` | — | Inspect Zed context and agent servers with credential fields masked. |
 | `open_in_zed` | `target_path`, `line=null` | Open a directory or file in Zed, optionally at a line. |
 | `daemon_health` | — | Read daemon health and active service count. Starts the daemon on demand. |
-| `open_runner_panel` | `workspace_path=null` | Open the interactive MCP App service panel (`ui://zed-runner/panel.html`, Antigravity `aux_pane` + `global`). App-only panel callbacks (`app_*`) have `visibility: ["app"]`. |
+| `open_runner_panel` | `workspace_path=null`, `scope="focused"`, `open_browser=false` | Open the session-focused MCP App service panel (`ui://zed-runner/panel.html`, Antigravity `aux_pane` + `global`) and mint a one-time local Web URL (optionally opening the browser for Codex/DSH/CLI workflows). App-only panel callbacks (`app_*`) have `visibility: ["app"]`. |
 
 Start and restart return `status`, `operation_id`, `run_id`, and `log_tail`. If `status="starting"`, poll `get_operation` until `succeeded`, `failed`, or `timeout`. For incremental log reads, pass the returned `next_cursor` as `cursor` with the same concrete `run_id`. Use `"current"` or `"previous"` as a run selector for the first read, or supply a retained run ID directly.
 
@@ -227,6 +229,7 @@ zed-runner [--state-dir DIR] daemon {start,stop,status}
 zed-runner [--state-dir DIR] doctor [--strict]
 zed-runner snippet [--client {antigravity,codex,claude,zed,generic}] [--local | --executable PATH]
 zed-runner init [--workspace PATH] [--force] [--dry-run]
+zed-runner [--state-dir DIR] ui [--workspace PATH] [--all] [--no-open]
 zed-runner [--state-dir DIR] watch [--workspace PATH] [--service ID] [--interval SEC] [--tail N] [--once]
 zed-runner [--state-dir DIR] status [--workspace DIR] [SERVICE_ID]
 zed-runner [--state-dir DIR] start [--workspace DIR] SERVICE_ID [--mode {run,debug}] [--wait SEC]

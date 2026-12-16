@@ -6,12 +6,15 @@ import os
 import re
 import secrets
 import socket
+import webbrowser
 from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, TypeVar
+from urllib.parse import urlencode
 
 import uvicorn
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -19,28 +22,38 @@ from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from . import __version__
 from ._ipc import DaemonEndpoint, FileLock, remove_owned_endpoint, resolve_state_dir, write_endpoint
+from ._panel_assets import load_panel_html, prepare_http_panel_html, validate_panel_url
 from .config import build_zed_debug_attach_config, load_workspace_services, validate_workspace_path
 from .logs import LogHub, redact_secrets
 from .models import (
     AuditEvent,
     DaemonStatus,
+    PanelScope,
     PanelSnapshot,
     PanelSummary,
+    PanelWorkspaceBrief,
     PanelWorkspaceSnapshot,
     RunMode,
     ServiceRuntimeState,
     ServiceSpec,
+    ServiceStatus,
+    WebUiTicket,
 )
 from .process_manager import ProcessSupervisor, enrich_state
 from .zed_bridge import discover_zed_workspaces, inspect_zed_config, open_in_zed, read_zed_logs
 
 _JSON = TypeAdapter(Any)
 _InputT = TypeVar("_InputT", bound=BaseModel)
+_ExpiringT = TypeVar("_ExpiringT", bound="_WebAccess | _PendingTicket")
+_TICKET_TTL = 60
+_SESSION_TTL = 24 * 60 * 60
+_UI_COOKIE = "zed_runner_ui"
+_PRIVATE_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 
 
 class _Input(BaseModel):
@@ -56,11 +69,61 @@ class _Status(_Workspace):
     service_id: str | None = None
 
 
-class _PanelSnapshot(_Input):
+class _WebSnapshot(_Input):
     workspace_path: str | None = None
+    scope: PanelScope = "all"
     include_zed: bool = True
+
+
+class _PanelSnapshot(_WebSnapshot):
+    context_paths: list[str] = Field(default_factory=list)
     limit: int = Field(default=30, ge=0, le=100)
     strict_allowlist: bool = False
+
+
+class _UiTicket(_Input):
+    workspace_path: str | None = None
+    scope: PanelScope = "focused"
+    read_only: bool = False
+    strict_allowlist: bool = False
+    allowed_roots: list[str] | None = None
+
+
+@dataclass(frozen=True)
+class _WebAccess:
+    expires_at: float
+    workspace_path: str | None
+    read_only: bool
+    strict_allowlist: bool
+    allowed_roots: list[Path] | None
+
+
+@dataclass(frozen=True)
+class _PendingTicket:
+    expires_at: float
+    options: _UiTicket
+    allowed_roots: list[Path] | None
+
+
+class _ServiceTarget(_Input):
+    workspace_path: str = Field(min_length=1)
+    service_id: str = Field(min_length=1)
+
+
+class _WebAction(_ServiceTarget):
+    action: Literal["start", "debug", "restart", "stop"]
+    force: bool = False
+
+
+class _WebLogs(_ServiceTarget):
+    run_id: str = "current"
+    cursor: int | None = Field(default=None, ge=0)
+    tail_lines: int = Field(default=120, ge=0)
+    mode: Literal["raw", "errors"] = "raw"
+
+
+class _WebUrl(_Input):
+    url: str
 
 
 class _Service(_Workspace):
@@ -113,6 +176,42 @@ class _ZedOpen(_Input):
     line: int | None = Field(default=None, ge=1)
 
 
+def _store_expiring(
+    entries: dict[str, _ExpiringT], key: str, value: _ExpiringT, now: float, limit: int
+) -> None:
+    for expired in [key for key, item in entries.items() if item.expires_at <= now]:
+        del entries[expired]
+    if len(entries) >= limit:
+        del entries[next(iter(entries))]
+    entries[key] = value
+
+
+def _config_flags(path: Path) -> tuple[bool, bool]:
+    config = path / ".zed"
+    return (config / "tasks.json").is_file(), (config / "runner.toml").is_file()
+
+
+def _find_config_ancestor(path: Path) -> Path | None:
+    home = Path.home().resolve()
+    for parent in path.parents[:8]:
+        if parent == parent.parent or parent == home:
+            break
+        if any(_config_flags(parent)):
+            return parent
+    return None
+
+
+def _check_allowed_path(path: Path, allowed_roots: list[Path] | None) -> bool:
+    return allowed_roots is None or any(path.is_relative_to(root) for root in allowed_roots)
+
+
+def _web_path(value: str, allowed_roots: list[Path] | None) -> Path:
+    path = Path(value).expanduser().resolve()
+    if not _check_allowed_path(path, allowed_roots):
+        raise PermissionError("Path is outside the allowed roots")
+    return path
+
+
 def _response(data: Any, status: int = 200) -> JSONResponse:
     return JSONResponse(_JSON.dump_python(data, mode="json"), status_code=status)
 
@@ -163,6 +262,10 @@ class _Daemon:
         self.last_request = 0.0
         self.in_flight = 0
         self.authorization = endpoint.headers["Authorization"].encode("ascii")
+        self._ui_hosts = {f"127.0.0.1:{endpoint.port}", f"localhost:{endpoint.port}"}
+        self._ui_origins = {f"http://{host}" for host in self._ui_hosts}
+        self._web_tickets: dict[str, _PendingTicket] = {}
+        self._web_sessions: dict[str, _WebAccess] = {}
 
     def application(self) -> Starlette:
         app = Starlette(
@@ -175,6 +278,14 @@ class _Daemon:
                 Route("/services/list", self.list_services, methods=["POST"]),
                 Route("/services/status", self.service_status, methods=["POST"]),
                 Route("/panel/snapshot", self.panel_snapshot, methods=["POST"]),
+                Route("/ui/ticket", self.ui_ticket, methods=["POST"]),
+                Route("/ui/auth", self.ui_auth),
+                Route("/ui", self.ui_panel),
+                Route("/ui/api/snapshot", self.web_snapshot, methods=["POST"]),
+                Route("/ui/api/action", self.web_action, methods=["POST"]),
+                Route("/ui/api/logs", self.web_logs, methods=["POST"]),
+                Route("/ui/api/open-zed", self.web_open_zed, methods=["POST"]),
+                Route("/ui/api/open-url", self.web_open_url, methods=["POST"]),
                 Route("/services/start", self.start_service, methods=["POST"]),
                 Route("/services/stop", self.stop_service, methods=["POST"]),
                 Route("/services/restart", self.restart_service, methods=["POST"]),
@@ -242,6 +353,9 @@ class _Daemon:
         self.in_flight += 1
         self.last_request = loop.time()
         try:
+            path = request.scope["path"]
+            if (path == "/ui" or path.startswith("/ui/")) and path != "/ui/ticket":
+                return await self.authorize_ui(request, call_next)
             received = request.headers.get("Authorization", "").encode("latin-1")
             if not secrets.compare_digest(received, self.authorization):
                 return JSONResponse(
@@ -253,6 +367,159 @@ class _Daemon:
         finally:
             self.in_flight -= 1
             self.last_request = loop.time()
+
+    async def authorize_ui(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        hosts = request.headers.getlist("host")
+        if len(hosts) != 1 or hosts[0].lower() not in self._ui_hosts:
+            return _response({"detail": "Invalid Host"}, 403)
+        if request.scope["path"].startswith("/ui/api/"):
+            if request.method != "POST":
+                return JSONResponse(
+                    {"detail": "Method Not Allowed"}, status_code=405, headers={"Allow": "POST"}
+                )
+            origins = request.headers.getlist("origin")
+            if (
+                len(origins) != 1
+                or origins[0].lower() not in self._ui_origins
+                or request.headers.getlist("x-zed-runner-ui") != ["1"]
+            ):
+                return _response({"detail": "Invalid UI request"}, 403)
+            token = request.cookies.get(_UI_COOKIE, "")
+            session = self._web_sessions.get(token)
+            if session is not None and session.expires_at <= asyncio.get_running_loop().time():
+                del self._web_sessions[token]
+                session = None
+            if session is None:
+                return _response({"detail": "Session expired"}, 401)
+            request.state.web_session = session
+        return await call_next(request)
+
+    async def ui_ticket(self, request: Request) -> JSONResponse:
+        options = await _payload(request, _UiTicket)
+        roots = None if options.allowed_roots is None else [
+            Path(path).expanduser().resolve() for path in options.allowed_roots
+        ]
+        if options.workspace_path is not None:
+            path = _web_path(options.workspace_path, roots)
+            options.workspace_path = str(validate_workspace_path(path))
+        token = secrets.token_urlsafe(24)
+        now = asyncio.get_running_loop().time()
+        _store_expiring(
+            self._web_tickets, token, _PendingTicket(now + _TICKET_TTL, options, roots), now, 128
+        )
+        ui_url = f"{self.endpoint.url}/ui"
+        return JSONResponse(
+            WebUiTicket(
+                ticket=token,
+                url=f"{ui_url}/auth?ticket={token}",
+                ui_url=ui_url,
+                expires_in_sec=_TICKET_TTL,
+                workspace_path=options.workspace_path,
+                scope=options.scope,
+            ).model_dump(mode="json"),
+            headers=_PRIVATE_HEADERS,
+        )
+
+    async def ui_auth(self, request: Request) -> Response:
+        ticket = self._web_tickets.pop(request.query_params.get("ticket", ""), None)
+        now = asyncio.get_running_loop().time()
+        if ticket is None or ticket.expires_at <= now:
+            return HTMLResponse(
+                "<!doctype html><html lang='en'><meta charset='utf-8'>"
+                "<title>Zed Runner</title><h1>Zed Runner link expired</h1>"
+                "<p>Run <code>zed-runner ui</code> or <code>open_runner_panel</code> "
+                "to get a new link.</p></html>",
+                status_code=401,
+                headers=_PRIVATE_HEADERS,
+            )
+
+        options = ticket.options
+        token = secrets.token_urlsafe(32)
+        session = _WebAccess(
+            expires_at=now + _SESSION_TTL,
+            workspace_path=options.workspace_path,
+            read_only=options.read_only,
+            strict_allowlist=options.strict_allowlist,
+            allowed_roots=ticket.allowed_roots,
+        )
+        _store_expiring(self._web_sessions, token, session, now, 64)
+        query = {"scope": options.scope}
+        if options.workspace_path is not None:
+            query["workspace"] = options.workspace_path
+        response = RedirectResponse(f"/ui?{urlencode(query)}", 302, headers=_PRIVATE_HEADERS)
+        response.set_cookie(
+            _UI_COOKIE, token, max_age=_SESSION_TTL, httponly=True, samesite="lax", path="/ui"
+        )
+        return response
+
+    async def ui_panel(self, request: Request) -> HTMLResponse:
+        html, csp = prepare_http_panel_html(load_panel_html())
+        return HTMLResponse(html, headers={
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "same-origin",
+            "Content-Security-Policy": csp,
+        })
+
+    async def web_snapshot(self, request: Request) -> JSONResponse:
+        session: _WebAccess = request.state.web_session
+        options = await _payload(request, _WebSnapshot)
+        snapshot = await self.build_panel_snapshot(
+            _PanelSnapshot(
+                **options.model_dump(),
+                context_paths=[session.workspace_path] if session.workspace_path else [],
+                strict_allowlist=session.strict_allowlist,
+            ),
+            allowed_roots=session.allowed_roots,
+            read_only=session.read_only,
+        )
+        return _response(snapshot)
+
+    async def web_action(self, request: Request) -> JSONResponse:
+        session: _WebAccess = request.state.web_session
+        if session.read_only:
+            raise PermissionError("Service actions are disabled in read-only mode")
+        options = await _payload(request, _WebAction)
+        workspace = _web_path(options.workspace_path, session.allowed_roots)
+        control = {
+            "workspace_path": str(workspace),
+            "service_id": options.service_id,
+            "strict_allowlist": session.strict_allowlist,
+            "agent_control": True,
+            "caller": "web-panel",
+        }
+        if options.action == "stop":
+            return await self.stop(_Stop(**control, force=options.force))
+        restart = options.action == "restart"
+        mode = None if restart else "debug" if options.action == "debug" else "run"
+        if mode == "debug":
+            state = self.supervisor.get_state(workspace, options.service_id)
+            restart = state is not None and state.current_run is not None
+        return await self.start_or_restart(
+            _Start(**control, mode=mode, wait_timeout_sec=2.0), restart=restart
+        )
+
+    async def web_logs(self, request: Request) -> JSONResponse:
+        session: _WebAccess = request.state.web_session
+        options = await _payload(request, _WebLogs)
+        path = _web_path(options.workspace_path, session.allowed_roots)
+        return await self.read_log_page(_ReadLog(
+            **options.model_dump(exclude={"workspace_path"}),
+            workspace_path=str(path),
+            strict_allowlist=session.strict_allowlist,
+        ))
+
+    async def web_open_zed(self, request: Request) -> JSONResponse:
+        session: _WebAccess = request.state.web_session
+        options = await _payload(request, _ZedOpen)
+        target = _web_path(options.target_path, session.allowed_roots)
+        return _response(await asyncio.to_thread(open_in_zed, target, options.line))
+
+    async def web_open_url(self, request: Request) -> JSONResponse:
+        options = await _payload(request, _WebUrl)
+        validate_panel_url(options.url)
+        if not await asyncio.to_thread(webbrowser.open, options.url, 2):
+            raise ValueError("The default browser could not open the service URL.")
+        return _response({"url": options.url, "opened": True})
 
     def daemon_status(self) -> DaemonStatus:
         return DaemonStatus(
@@ -339,9 +606,9 @@ class _Daemon:
         return _response([_safe_spec(spec) for spec in services])
 
     def workspace_states(
-        self, workspace: Path, services: list[ServiceSpec]
+        self, supervised: list[ServiceRuntimeState], services: list[ServiceSpec]
     ) -> dict[str, ServiceRuntimeState]:
-        states = {state.spec.id: state for state in self.supervisor.get_states(workspace)}
+        states = {state.spec.id: state for state in supervised}
         for spec in services:
             if spec.id in states:
                 states[spec.id].spec = spec
@@ -358,7 +625,7 @@ class _Daemon:
     async def service_status(self, request: Request) -> JSONResponse:
         options = await _payload(request, _Status)
         workspace, services = await self.catalog(options)
-        states = self.workspace_states(workspace, services)
+        states = self.workspace_states(self.supervisor.get_states(workspace), services)
         if options.service_id is not None:
             if options.service_id not in states:
                 raise HTTPException(404, f"Unknown service {options.service_id!r}")
@@ -366,20 +633,23 @@ class _Daemon:
         return _response(await self.enriched_states(list(states.values())))
 
     async def panel_snapshot(self, request: Request) -> JSONResponse:
-        options = await _payload(request, _PanelSnapshot)
-        active: dict[Path, Path] = {}
+        return _response(await self.build_panel_snapshot(await _payload(request, _PanelSnapshot)))
+
+    async def build_panel_snapshot(
+        self,
+        options: _PanelSnapshot,
+        *,
+        allowed_roots: list[Path] | None = None,
+        read_only: bool = False,
+    ) -> PanelSnapshot:
+        active: dict[Path, str] = {}
         for path in sorted(self.supervisor.active_workspaces()):
             with suppress(OSError, ValueError, RuntimeError):
                 resolved = path.resolve()
-                active[Path(os.path.normcase(resolved))] = resolved
+                if _check_allowed_path(resolved, allowed_roots):
+                    active[resolved] = "runner"
 
-        candidates = {key: (path, "runner") for key, path in active.items()}
-        explicit = None
-        if options.workspace_path is not None:
-            path = validate_workspace_path(options.workspace_path)
-            explicit = Path(os.path.normcase(path))
-            candidates.setdefault(explicit, (path, "runner"))
-
+        known = active.copy()
         if options.include_zed and options.limit:
             zed = []
             with suppress(OSError, ValueError, RuntimeError):
@@ -391,31 +661,93 @@ class _Daemon:
                         continue
                     with suppress(OSError, ValueError, RuntimeError):
                         resolved = path.resolve()
-                        key = Path(os.path.normcase(resolved))
-                        if key not in active and not (info.has_tasks_json or info.has_runner_toml):
+                        if not _check_allowed_path(resolved, allowed_roots):
                             continue
-                        if key not in candidates or candidates[key][1] == "runner":
-                            candidates[key] = (resolved, info.channel)
+                        if known.get(resolved, "runner") == "runner" and (
+                            resolved in active or any(_config_flags(resolved))
+                        ):
+                            known[resolved] = info.channel
+
+        explicit_root = None
+        if options.workspace_path is not None:
+            path = _web_path(options.workspace_path, allowed_roots)
+            explicit_root = validate_workspace_path(path)
+        context_roots: dict[Path, None] = {}
+        for raw_path in options.context_paths:
+            with suppress(OSError, ValueError, RuntimeError):
+                path = _web_path(raw_path, allowed_roots)
+                context_roots[validate_workspace_path(path)] = None
+
+        hints = dict(context_roots)
+        if explicit_root is not None:
+            hints[explicit_root] = None
+        direct_matches: dict[Path, Path] = {}
+        for path in hints:
+            if path in known or any(_config_flags(path)):
+                direct_matches[path] = path
+            elif (ancestor := _find_config_ancestor(path)) is not None and _check_allowed_path(
+                ancestor, allowed_roots
+            ):
+                direct_matches[path] = ancestor
+        known_paths = dict.fromkeys([*known, *direct_matches.values()])
+
+        def match(path: Path) -> list[Path]:
+            if path in direct_matches:
+                return [direct_matches[path]]
+            descendants = [candidate for candidate in known_paths if candidate.is_relative_to(path)]
+            return descendants or [path]
+
+        explicit = match(explicit_root) if explicit_root is not None else []
+        context_targets = dict.fromkeys(target for path in context_roots for target in match(path))
+        candidates = dict.fromkeys([*active, *explicit, *context_targets, *known])
+
+        scope = options.scope
+        if scope == "focused":
+            selected = set(explicit or context_targets or (active if len(active) == 1 else ()))
+            if not selected:
+                scope = "all"
+        if scope == "all":
+            selected = set(candidates)
 
         workspaces = []
-        for key, (path, channel) in candidates.items():
+        index = []
+        for path in candidates:
+            has_tasks_json, has_runner_toml = _config_flags(path)
+            channel = known.get(path, "runner")
+            name = path.name or str(path)
+            supervised = self.supervisor.get_states(path)
+            brief = PanelWorkspaceBrief(
+                workspace_path=str(path),
+                name=name,
+                channel=channel,
+                has_tasks_json=has_tasks_json,
+                has_runner_toml=has_runner_toml,
+                in_context=path in context_targets,
+                active_count=sum(state.current_run is not None for state in supervised),
+                running_count=sum(
+                    state.status in (ServiceStatus.RUNNING, ServiceStatus.READY)
+                    for state in supervised
+                ),
+                failed_count=sum(state.status == ServiceStatus.FAILED for state in supervised),
+            )
+            index.append(brief)
+            if path not in selected:
+                continue
             try:
-                has_tasks_json = (path / ".zed" / "tasks.json").is_file()
-                has_runner_toml = (path / ".zed" / "runner.toml").is_file()
-                configured = has_tasks_json or has_runner_toml
-                if key not in active and key != explicit and not configured:
-                    continue
-                services = await asyncio.to_thread(
-                    load_workspace_services, path, strict_allowlist=options.strict_allowlist
-                )
+                services = []
+                if has_tasks_json or has_runner_toml:
+                    services = await asyncio.to_thread(
+                        load_workspace_services, path, strict_allowlist=options.strict_allowlist
+                    )
             except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
                 continue
-            workspace_states = self.workspace_states(path, services)
+            workspace_states = self.workspace_states(supervised, services)
             states = await self.enriched_states(list(workspace_states.values()))
+            brief.total_count = len(states)
             workspaces.append(
                 PanelWorkspaceSnapshot(
                     workspace_path=str(path),
-                    name=path.name or str(path),
+                    name=name,
                     channel=channel,
                     has_tasks_json=has_tasks_json,
                     has_runner_toml=has_runner_toml,
@@ -423,14 +755,14 @@ class _Daemon:
                 )
             )
 
-        return _response(
-            PanelSnapshot(
-                daemon=self.daemon_status(),
-                generated_at=datetime.now(UTC).isoformat(),
-                summary=PanelSummary.from_workspaces(workspaces),
-                workspaces=workspaces,
-            )
-        )
+        return PanelSnapshot(
+            daemon=self.daemon_status(),
+            generated_at=datetime.now(UTC).isoformat(),
+            summary=PanelSummary(),
+            read_only=read_only,
+            scope=scope,
+            context_workspaces=[str(path) for path in context_roots],
+        ).with_workspaces(workspaces, index)
 
     async def start_service(self, request: Request) -> JSONResponse:
         return await self.start_or_restart(await _payload(request, _Start), restart=False)
@@ -461,7 +793,9 @@ class _Daemon:
         )
 
     async def stop_service(self, request: Request) -> JSONResponse:
-        options = await _payload(request, _Stop)
+        return await self.stop(await _payload(request, _Stop))
+
+    async def stop(self, options: _Stop) -> JSONResponse:
         workspace, services = await self.catalog(options)
         state = self.supervisor.get_state(workspace, options.service_id)
         spec = next((item for item in services if item.id == options.service_id), None)
@@ -501,7 +835,9 @@ class _Daemon:
         return path, state.spec if state is not None else None
 
     async def read_logs(self, request: Request) -> JSONResponse:
-        options = await _payload(request, _ReadLog)
+        return await self.read_log_page(await _payload(request, _ReadLog))
+
+    async def read_log_page(self, options: _ReadLog) -> JSONResponse:
         path, spec = self.resolve_log(options)
         error_regex = spec.error_regex if spec is not None else None
         if options.mode == "errors" and error_regex is None:
@@ -560,7 +896,9 @@ class _Daemon:
         return _response(await asyncio.to_thread(open_in_zed, options.target_path, options.line))
 
 
-def run_daemon(state_dir: Path, *, port: int = 0, idle_timeout_sec: float = 1800.0) -> int:
+def run_daemon(
+    state_dir: Path, *, port: int | None = None, idle_timeout_sec: float = 1800.0
+) -> int:
     """Run one loopback daemon, holding its instance lock for its lifetime."""
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     instance = FileLock(state_dir / "daemon.instance.lock")
@@ -568,7 +906,19 @@ def run_daemon(state_dir: Path, *, port: int = 0, idle_timeout_sec: float = 1800
         return 0
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-            listener.bind(("127.0.0.1", port))
+            if port is None:
+                preferred = 0
+                with suppress(ValueError):
+                    preferred = int(os.getenv("ZED_RUNNER_PORT", "0"))
+                if 1 <= preferred <= 65535:
+                    try:
+                        listener.bind(("127.0.0.1", preferred))
+                    except OSError:
+                        listener.bind(("127.0.0.1", 0))
+                else:
+                    listener.bind(("127.0.0.1", 0))
+            else:
+                listener.bind(("127.0.0.1", port))
             record = DaemonEndpoint(
                 port=listener.getsockname()[1],
                 pid=os.getpid(),
@@ -600,12 +950,12 @@ def main(argv: list[str] | None = None) -> int:
     """Run the daemon entry point."""
     parser = argparse.ArgumentParser(prog="python -m zed_runner_mcp.daemon")
     parser.add_argument("--state-dir", type=Path)
-    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--port", type=int)
     parser.add_argument(
         "--idle-timeout", type=float, default=os.getenv("ZED_RUNNER_IDLE_TIMEOUT", "1800")
     )
     options = parser.parse_args(argv)
-    if not 0 <= options.port <= 65535:
+    if options.port is not None and not 0 <= options.port <= 65535:
         parser.error("--port must be between 0 and 65535")
     if not 0 <= options.idle_timeout < float("inf"):
         parser.error("--idle-timeout must be a finite nonnegative number")

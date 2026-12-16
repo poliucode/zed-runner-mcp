@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -10,19 +11,22 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
-from mcp.types import CallToolResult
+from mcp.shared.memory import create_client_server_memory_streams
+from mcp.types import CallToolResult, ListRootsResult, Root
 
 from zed_runner_mcp import server
-from zed_runner_mcp.client import DaemonClient
+from zed_runner_mcp.client import DaemonClient, DaemonError
 from zed_runner_mcp.models import (
     DaemonStatus,
     ListeningPort,
     PanelSnapshot,
     PanelSummary,
+    PanelWorkspaceBrief,
     PanelWorkspaceSnapshot,
     ServiceRuntimeState,
     ServiceSpec,
     ServiceStatus,
+    WebUiTicket,
 )
 from zed_runner_mcp.server import create_mcp_server
 
@@ -187,6 +191,13 @@ async def test_panel_entrypoints_and_visible_snapshot(
         ),
         generated_at="2026-01-01T00:00:00Z",
         summary=PanelSummary(total=2, workspaces_total=2),
+        scope="focused",
+        workspace_index=[
+            PanelWorkspaceBrief(workspace_path=str(outside), name=outside.name, active_count=1)
+        ],
+        context_workspaces=[str(root), str(outside)],
+        other_active_workspaces=1,
+        other_active_services=1,
         workspaces=[
             PanelWorkspaceSnapshot(
                 name=path.name,
@@ -204,11 +215,16 @@ async def test_panel_entrypoints_and_visible_snapshot(
     )
     get_snapshot = AsyncMock(return_value=snapshot)
     monkeypatch.setattr(DaemonClient, "get_panel_snapshot", get_snapshot)
+    monkeypatch.setattr(
+        DaemonClient, "create_ui_ticket", AsyncMock(side_effect=DaemonError("offline"))
+    )
     mcp = create_mcp_server(allowed_roots=[root], read_only=True, strict_allowlist=True)
     tools = {tool.name: tool for tool in await mcp.list_tools()}
     assert set(tools) == _TOOLS
     opener = tools["open_runner_panel"]
     assert opener.title == "Zed Runner"
+    assert "ctx" not in opener.input_schema["properties"]
+    assert "ctx" not in tools["app_panel_snapshot"].input_schema["properties"]
     assert opener.meta["ui"]["resourceUri"] == _PANEL_URI
     assert opener.meta["com.google.antigravity/ui"]["entrypoints"] == [
         {"type": "aux_pane", "title": "Zed Runner", "hideFloatingComposer": True},
@@ -222,17 +238,23 @@ async def test_panel_entrypoints_and_visible_snapshot(
     assert isinstance(result, CallToolResult) and "Zed Runner" in result.content[0].text
     view = PanelSnapshot.model_validate(result.structured_content)
     assert view.read_only
+    assert view.focused_workspace == str(root)
+    assert view.context_workspaces == [str(root)]
+    assert view.workspace_index == []
+    assert view.other_active_workspaces == view.other_active_services == 0
     assert [ws.workspace_path for ws in view.workspaces] == [str(root)]
     assert view.summary == PanelSummary(
         total=1, ready=1, workspaces_total=1, listening_ports_total=1
     )
     get_snapshot.assert_awaited_once_with(
-        workspace_path=None, include_zed=True, strict_allowlist=True,
+        workspace_path=None, context_paths=[], scope="focused", include_zed=True,
+        strict_allowlist=True,
     )
     filtered = await _call(mcp, "app_panel_snapshot", workspace_path=str(root), include_zed=False)
     assert PanelSnapshot.model_validate(filtered) == view
     get_snapshot.assert_awaited_with(
-        workspace_path=root.resolve(), include_zed=False, strict_allowlist=True,
+        workspace_path=root.resolve(), context_paths=[root.resolve()], scope="focused",
+        include_zed=False, strict_allowlist=True,
     )
     with pytest.raises(ToolError, match="outside the allowed roots"):
         await _call(mcp, "app_panel_snapshot", workspace_path=str(outside))
@@ -322,3 +344,112 @@ async def test_mcp_stdio_connects_to_shared_daemon_with_clean_protocol_output(ru
         assert result.structured_content["host"] == "127.0.0.1"
         assert result.structured_content["pid"] == daemon.pid
     assert await runner.client.get_daemon_status() == daemon
+
+
+@asynccontextmanager
+async def _connected_mcp(mcp: MCPServer, **client_options):
+    lowlevel = mcp._lowlevel_server
+    async with (
+        create_client_server_memory_streams() as (client_streams, server_streams),
+        asyncio.TaskGroup() as group,
+    ):
+        server_task = group.create_task(lowlevel.run(
+            *server_streams, lowlevel.create_initialization_options(), raise_exceptions=True
+        ))
+        try:
+            async with ClientSession(*client_streams, **client_options) as session:
+                await session.initialize()
+                yield session
+        finally:
+            server_task.cancel()
+
+
+async def test_panel_mcp_roots_precedence_and_session_sticky_workspaces(
+    runner: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sticky = runner.workspace
+    other = tmp_path / "another workspace"
+    other.mkdir()
+    outside = tmp_path / "outside allowed roots"
+    outside.mkdir()
+    root = tmp_path / "root with spaces"
+    (root / ".zed").mkdir(parents=True)
+    (root / ".zed" / "tasks.json").write_text("[]", encoding="utf-8")
+    mcp = create_mcp_server(allowed_roots=[sticky, other, root])
+    roots = AsyncMock(return_value=ListRootsResult(roots=[
+        Root(uri=outside.as_uri()),
+        Root(uri=root.as_uri()),
+        Root(uri=root.as_uri()),
+    ]))
+
+    async def panel(client: ClientSession, **options) -> PanelSnapshot:
+        result = await client.call_tool("app_panel_snapshot", {"include_zed": False, **options})
+        assert not result.is_error, result
+        return PanelSnapshot.model_validate(result.structured_content)
+
+    async with (
+        asyncio.timeout(20),
+        _connected_mcp(mcp, list_roots_callback=roots) as first,
+        _connected_mcp(mcp) as second,
+    ):
+        for session, path in ((first, sticky), (second, other)):
+            listed = await session.call_tool("list_services", {"workspace_path": str(path)})
+            assert not listed.is_error
+        explicit = await panel(first, workspace_path=str(other))
+        assert explicit.focused_workspace == str(other)
+        roots.assert_not_awaited()
+        focused = await panel(first)
+        assert focused.focused_workspace == str(root)
+        assert focused.context_workspaces == [str(root)]
+        roots.assert_awaited_once()
+        assert (await panel(second)).focused_workspace == str(other)
+
+        roots.return_value = ListRootsResult(roots=[Root(uri=outside.as_uri())])
+        assert (await panel(first)).focused_workspace == str(sticky)
+        roots.side_effect = RuntimeError("roots unavailable")
+        assert (await panel(first)).focused_workspace == str(sticky)
+
+    fallback = await _call(mcp, "app_panel_snapshot", include_zed=False)
+    assert fallback["focused_workspace"] == str(other)
+
+
+@pytest.mark.parametrize("effective_scope", ["focused", "all"])
+async def test_open_panel_launches_browser_with_restricted_ticket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, effective_scope: str,
+) -> None:
+    snapshot = PanelSnapshot(
+        daemon=DaemonStatus(
+            pid=1, host="127.0.0.1", port=1234, started_at="2026-01-01T00:00:00Z",
+            version="0.1.0", active_services=0,
+        ),
+        scope=effective_scope,
+        generated_at="2026-01-01T00:00:00Z",
+        summary=PanelSummary(),
+        workspaces=[PanelWorkspaceSnapshot(workspace_path=str(tmp_path), name=tmp_path.name)],
+    )
+    monkeypatch.chdir(tmp_path)
+    get_snapshot = AsyncMock(return_value=snapshot)
+    monkeypatch.setattr(DaemonClient, "get_panel_snapshot", get_snapshot)
+    ticket = WebUiTicket(
+        ticket="sample",
+        url="http://127.0.0.1:1234/ui/auth?ticket=sample",
+        ui_url="http://127.0.0.1:1234/ui",
+    )
+    create_ticket = AsyncMock(return_value=ticket)
+    monkeypatch.setattr(DaemonClient, "create_ui_ticket", create_ticket)
+    browser = Mock(return_value=True)
+    monkeypatch.setattr(server.webbrowser, "open", browser)
+    mcp = create_mcp_server(allowed_roots=[tmp_path], read_only=True, strict_allowlist=True)
+    result = await mcp.call_tool("open_runner_panel", {"open_browser": True})
+    get_snapshot.assert_awaited_once_with(
+        workspace_path=None, context_paths=[tmp_path.resolve()], scope="focused", include_zed=True,
+        strict_allowlist=True,
+    )
+    create_ticket.assert_awaited_once_with(
+        workspace_path=str(tmp_path) if effective_scope == "focused" else None,
+        scope=effective_scope, read_only=True, strict_allowlist=True,
+        allowed_roots=[tmp_path.resolve()],
+    )
+    browser.assert_called_once_with(ticket.url, 2)
+    assert ticket.url in result.content[0].text
+    assert ticket.url not in str(result.structured_content)
